@@ -1,0 +1,21 @@
+# Per-actor EgressPolicy. Rendered by scripts/60-deploy-actor.sh.
+rules:
+# The broker: the gateway terminates TLS and replaces the placeholder
+# Authorization header with an actor JWT whose aud is the STS client ID.
+- https:
+    hostnames: ["__BROKER_HOST__"]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: ""
+        actorJwt:
+          audiences: ["sts.amazonaws.com"]
+          expirationSeconds: 900
+# AWS APIs: passed through untouched, so the SDK's SigV4 signatures reach AWS.
+- tlsPassthrough:
+    hostnames:
+    - "*.s3.__AWS_REGION__.amazonaws.com"
+    - "s3.__AWS_REGION__.amazonaws.com"
+    - "sts.__AWS_REGION__.amazonaws.com"
+    ports:
+      numbers: [443]

@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 540" width="1020" height="540" role="img" aria-label="Components and trust: in the kind cluster, the actor's connections are redirected to atunnel, which opens an mTLS CONNECT to the egress gateway with a worker-for-actor certificate. The gateway asks ate-api-server to mint an actor JWT and puts it in the broker request; S3 calls pass through. ate-idp-server serves the public keys, which 40-publish-issuer.sh copies to an S3 + CloudFront issuer. In AWS, the broker Lambda passes the JWT to STS, which checks it against the IAM OIDC provider and the role's trust policy, fetching the key set from CloudFront. Nothing in AWS connects to the cluster.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.h{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.note{fill:#ffffff;stroke:#8c959f;stroke-dasharray:3 3}
+.grp{fill:none;stroke:#8c959f;stroke-dasharray:6 4}.zone{fill:none;stroke:#8c959f;stroke-width:1.5}
+.ln{stroke:#1f2328;stroke-width:1.25;fill:none}.ret{stroke-dasharray:5 4}.ah{fill:#1f2328}
+.jw{stroke:#8250df;stroke-width:2;fill:none}.jwt{fill:#8250df}.ahj{fill:#8250df}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
+.box{fill:#161b22;stroke:#656c76}.note{fill:#0d1117;stroke:#656c76}.grp{stroke:#656c76}.zone{stroke:#656c76}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}
+.jw{stroke:#ab7df8}.jwt{fill:#ab7df8}.ahj{fill:#ab7df8}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+<marker id="j" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ahj"/></marker>
+</defs>
+<rect class="bg" width="1020" height="540"/>
+<text x="20" y="28" class="t">Components and trust: the cluster signs, AWS verifies (step 1)</text>
+
+<!-- the laptop -->
+<rect class="zone" x="20" y="46" width="470" height="430" rx="10"/>
+<text x="34" y="66" class="n mu">laptop: kind cluster aws-fed</text>
+
+<rect class="grp" x="36" y="80" width="170" height="160" rx="8"/>
+<text x="48" y="97" class="n mu">worker pod (s3-agent)</text>
+<rect class="box" x="46" y="106" width="150" height="50" rx="6"/>
+<text x="121" y="127" text-anchor="middle" class="b">s3-agent-1</text>
+<text x="121" y="145" text-anchor="middle" class="n mu">boto3, no credentials</text>
+<rect class="box" x="46" y="178" width="150" height="50" rx="6"/>
+<text x="121" y="199" text-anchor="middle" class="b">atunnel</text>
+<text x="121" y="217" text-anchor="middle" class="n mu">DNS filter, tunnel</text>
+<line class="ln" x1="121" y1="156" x2="121" y2="178" marker-end="url(#a)"/>
+
+<rect class="box" x="316" y="178" width="160" height="50" rx="6"/>
+<text x="396" y="199" text-anchor="middle" class="b">egress gateway</text>
+<text x="396" y="217" text-anchor="middle" class="m mu">atenet-egress</text>
+<line class="ln" x1="196" y1="203" x2="316" y2="203" marker-end="url(#a)"/>
+<text x="256" y="195" text-anchor="middle" class="n h">mTLS CONNECT</text>
+<text x="256" y="221" text-anchor="middle" class="n mu h">worker-for-actor</text>
+
+<rect class="box" x="316" y="282" width="160" height="50" rx="6"/>
+<text x="396" y="303" text-anchor="middle" class="b">ate-api-server</text>
+<text x="396" y="321" text-anchor="middle" class="n mu">signs actor JWTs</text>
+<line class="ln" x1="396" y1="228" x2="396" y2="282" marker-end="url(#a)"/>
+<text x="388" y="259" text-anchor="end" class="n h">mint for the caller</text>
+
+<rect class="box" x="316" y="382" width="160" height="50" rx="6"/>
+<text x="396" y="403" text-anchor="middle" class="b">ate-idp-server</text>
+<text x="396" y="421" text-anchor="middle" class="n mu">public keys (JWKS)</text>
+<line class="ln ret" x1="396" y1="332" x2="396" y2="382"/>
+<text x="388" y="361" text-anchor="end" class="n mu h">same key pool</text>
+
+<rect class="note" x="36" y="262" width="250" height="88" rx="4"/>
+<text x="48" y="282" class="n b">EgressPolicy, one per actor</text>
+<text x="48" y="300" class="n">https: for the broker's host, put an</text>
+<text x="48" y="318" class="n">actor JWT in Authorization</text>
+<text x="48" y="336" class="n">tlsPassthrough: S3 and STS, port 443</text>
+
+<text x="36" y="460" class="n mu">Nothing in AWS connects to the cluster.</text>
+
+<!-- AWS -->
+<rect class="zone" x="530" y="46" width="470" height="430" rx="10"/>
+<text x="544" y="66" class="n mu">AWS (us-west-2)</text>
+
+<rect class="box" x="820" y="80" width="160" height="50" rx="6"/>
+<text x="900" y="101" text-anchor="middle" class="b">S3 data bucket</text>
+<text x="900" y="119" text-anchor="middle" class="m mu">actor/&lt;atespace&gt;/&lt;name&gt;/</text>
+
+<rect class="box" x="560" y="178" width="160" height="50" rx="6"/>
+<text x="640" y="199" text-anchor="middle" class="b">broker</text>
+<text x="640" y="217" text-anchor="middle" class="n mu">Lambda function URL</text>
+
+<rect class="box" x="820" y="178" width="160" height="50" rx="6"/>
+<text x="900" y="199" text-anchor="middle" class="b">AWS STS</text>
+<text x="900" y="217" text-anchor="middle" class="n mu">verifies the JWT</text>
+
+<rect class="box" x="760" y="262" width="230" height="100" rx="6"/>
+<text x="875" y="282" text-anchor="middle" class="b">IAM</text>
+<text x="772" y="302" class="n">OIDC provider: the issuer,</text>
+<text x="772" y="318" class="n">audience sts.amazonaws.com</text>
+<text x="772" y="336" class="n">role trust: sub like</text>
+<text x="772" y="352" class="m">actor/aws-fed/*</text>
+<line class="ln" x1="900" y1="228" x2="900" y2="262" marker-end="url(#a)"/>
+<text x="908" y="250" class="n mu">checks</text>
+
+<rect class="box" x="560" y="382" width="180" height="50" rx="6"/>
+<text x="650" y="403" text-anchor="middle" class="b">issuer</text>
+<text x="650" y="421" text-anchor="middle" class="n mu">S3 + CloudFront copy</text>
+<polyline class="ln" points="800,362 800,407 740,407" marker-end="url(#a)"/>
+<text x="808" y="400" class="n h">STS fetches the</text>
+<text x="808" y="416" class="n h">discovery doc and key set</text>
+
+<!-- the paths between them -->
+<line class="jw" x1="476" y1="203" x2="560" y2="203" marker-end="url(#j)"/>
+<text x="532" y="156" text-anchor="middle" class="n jwt h">GET broker</text>
+<text x="532" y="172" text-anchor="middle" class="m jwt h">Authorization: actor JWT</text>
+<line class="jw" x1="720" y1="203" x2="820" y2="203" marker-end="url(#j)"/>
+<text x="770" y="195" text-anchor="middle" class="n jwt h">the JWT, as is</text>
+
+<polyline class="ln" points="436,178 436,105 820,105" marker-end="url(#a)"/>
+<text x="452" y="97" class="n h">S3 calls, SigV4-signed by the SDK (tlsPassthrough)</text>
+
+<line class="ln ret" x1="476" y1="407" x2="560" y2="407" marker-end="url(#a)"/>
+<text x="518" y="452" text-anchor="middle" class="n h">copied by 40-publish-issuer.sh</text>
+
+<text x="20" y="506" class="n mu">Purple: the actor JWT. It exists only between the gateway, the broker, and STS. The broker needs no AWS credentials to call AssumeRoleWithWebIdentity.</text>
+<text x="20" y="526" class="n mu">The trust is the issuer's key: STS accepts a JWT only if that key signed it, and only the cluster holds the private half.</text>
+</svg>

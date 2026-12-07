@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS side of the Substrate actor federation POC: an IAM OIDC provider that
+  trusts Substrate's actor JWT issuer, a role actors assume with their own
+  identity, a data bucket with one prefix per actor, and the credentials
+  broker. Rendered by scripts/50-aws-federation.sh, which fills in the issuer
+  host and the broker code.
+
+Parameters:
+  Atespace:
+    Type: String
+    Description: Only actors in this atespace may assume the role.
+  Audience:
+    Type: String
+    Default: sts.amazonaws.com
+    Description: The aud the egress policy requests in actor JWTs.
+  AllowedSourceCidr:
+    Type: String
+    Default: ""
+    Description: >
+      Source addresses the role's credentials work from. Set to the egress
+      gateway's public address to stop credentials that leave the actor from
+      working anywhere else. Empty adds no source condition.
+
+Conditions:
+  RestrictSourceIp: !Not [!Equals [!Ref AllowedSourceCidr, ""]]
+
+Resources:
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://__ISSUER_HOST__
+      ClientIdList:
+        - !Ref Audience
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  # One role for every actor in the atespace. Each session carries the actor's
+  # sub, and the permissions below use it to keep actors in their own prefix.
+  ActorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "__ISSUER_HOST__:aud": !Ref Audience
+              StringLike:
+                "__ISSUER_HOST__:sub": !Sub "actor/${Atespace}/*"
+      Policies:
+        - PolicyName: own-prefix
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ObjectsUnderOwnPrefix
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Join ["", [!GetAtt DataBucket.Arn, "/${__ISSUER_HOST__:sub}/*"]]
+                Condition: !If
+                  - RestrictSourceIp
+                  - IpAddress:
+                      aws:SourceIp: !Ref AllowedSourceCidr
+                  - !Ref AWS::NoValue
+              - Sid: ListOwnPrefix
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: ["${__ISSUER_HOST__:sub}/*"]
+                  IpAddress: !If
+                    - RestrictSourceIp
+                    - aws:SourceIp: !Ref AllowedSourceCidr
+                    - !Ref AWS::NoValue
+
+  BrokerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  Broker:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 10
+      Role: !GetAtt BrokerExecutionRole.Arn
+      Environment:
+        Variables:
+          ROLE_ARN: !GetAtt ActorRole.Arn
+          # botocore refreshes credentials once fewer than 15 minutes remain,
+          # so shorter sessions make it refetch on every call.
+          DURATION_SECONDS: "3600"
+      Code:
+        ZipFile: |
+__BROKER_CODE__
+
+  BrokerUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !Ref Broker
+      AuthType: NONE
+
+  # The broker holds no credentials and returns them only for a JWT that STS
+  # accepts, so the URL can be public.
+  BrokerUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Broker
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  BrokerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Broker
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  BrokerUrl:
+    Value: !GetAtt BrokerUrl.FunctionUrl
+  BrokerFunctionName:
+    Value: !Ref Broker
+  DataBucketName:
+    Value: !Ref DataBucket
+  ActorRoleArn:
+    Value: !GetAtt ActorRole.Arn
+  OIDCProviderArn:
+    Value: !Ref OIDCProvider

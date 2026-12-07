@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aws-fed
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: s3-agent
+  namespace: aws-fed
+  labels:
+    workload: s3-agent
+spec:
+  replicas: 2
+  workerImage: ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.1
+  sandboxClasses:
+  - name: gvisor

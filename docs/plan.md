@@ -1,0 +1,55 @@
+# Plan and progress
+
+Goal: show an Agent Substrate Actor calling AWS (S3) with credentials that AWS issues to that Actor's own identity, through OIDC federation with Substrate's actor JWT issuer. Substrate runs on kind; AWS sits only on the trust side.
+
+## Milestones
+
+- [x] **1. Cluster and Substrate.** kind cluster `aws-fed` with the pod certificate feature gates; Substrate v1.0.1 installed from the kagent Helm charts with `kubectl ate install`; RS256 actor JWT pool.
+- [x] **2. Public issuer.** S3 + CloudFront stack; `ateApi.actorJWTIssuer` set to the CloudFront URL; discovery document and JWKS published and reachable from the internet.
+- [x] **3. AWS federation.** IAM OIDC provider for the issuer, data bucket, IAM role with a trust policy on `sub` and per-actor S3 prefixes via `${<issuer>:sub}`, and the credentials broker as a Lambda function URL.
+- [x] **4. Actor.** Python + boto3 image, ActorTemplate, EgressPolicy with an `https` rule for the broker (actor JWT injected into `Authorization`) and a `tlsPassthrough` rule for S3.
+- [x] **5. Demo.** Two actors; each writes and reads its own prefix; actor 2 is denied actor 1's prefix. Also the failure cases (no egress policy, other atespace, forged JWT), credentials surviving suspend and resume, refresh after expiry, and CloudTrail showing the `AssumeRoleWithWebIdentity` subject. `./walkthrough.sh` runs it all; [walkthrough.md](walkthrough.md) explains each command.
+- [x] **6. Hardening.** Optional `aws:SourceIp` condition on the role (`ALLOWED_SOURCE_CIDR`), so credentials that leave the actor don't work from elsewhere. Verified with a throwaway Lambda as the "elsewhere"; the walkthrough uses CloudShell.
+- [ ] **7. Gateway signing.** The egress gateway signs AWS requests for the actor, so the actor holds only placeholder keys. Plan and phases: [gateway-signing.md](gateway-signing.md). The broker stays as the "today" baseline.
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| kind v0.33 (Kubernetes 1.37), not EKS | The charts need `ClusterTrustBundle`, `ClusterTrustBundleProjection`, `PodCertificateRequest`, and `certificates.k8s.io/v1beta1`, which EKS doesn't let you enable. kind also makes it obvious that AWS trusts the issuer, not the network. v0.33 is what v1.0.1 is tested with; on 1.35 nodes `kubectl ate proxy` fails because the v1.0.1 CLI sends the 1.37 PodCertificateRequest shape. The scripts install kind v0.33 into `bin/` instead of changing the system kind. |
+| Substrate v1.0.1 via `kubectl ate install` | It is the kagent fork's tested Helm path (its `helm-e2e` workflow). It installs the four Helm releases from charts built into the v1.0.1 binary and creates the CA pools, database, and identity secrets the charts expect. `helm list` shows the releases. |
+| Issuer on S3 + CloudFront | Public WebPKI certificate on a bare host (Substrate's issuer can't have a path), no domain needed, and no inbound path to the cluster. The cost: rerun `40-publish-issuer.sh` after key rotation. |
+| RS256 signing key | Avoids depending on STS ES256 support. `kubectl ate install` only creates an ES256 pool when none exists, so we create the RS256 pool first. |
+| Container-credentials broker | AWS APIs need SigV4 on every request, so the gateway can't inject a static header the way it can for a GCP bearer token. The SDK's `AWS_CONTAINER_CREDENTIALS_FULL_URI` provider gets credentials from the broker; the gateway swaps the placeholder `Authorization` header for the actor JWT; the broker calls `AssumeRoleWithWebIdentity`. The broker holds no AWS credentials. |
+| Broker as a Lambda function URL | Public HTTPS with no cluster ingress. |
+| `aws:SourceIp` off by default | The walkthrough shows leaked credentials working first, then locks them. The condition is left out entirely when `ALLOWED_SOURCE_CIDR` is empty, because `IpAddress` fails when the key is missing (for example, through a VPC endpoint). |
+| 3600s role sessions | botocore refreshes container credentials once fewer than 15 minutes remain, so 900s sessions made it call the broker on every API call. |
+| Diagrams: hand-written SVG in `docs/diagrams/` | Five at the start of walkthrough steps 1, 3, 5, 6, and 7, plus the container credential provider on ECS, EKS Pod Identity, and here (README only; the flow is in the README too): components and trust, the credential flow, which check stops each attempt, the key across suspend and refresh, and the source IP lock. Plain SVG renders on GitHub and in editors with no build step, and switches colors with `prefers-color-scheme`. Same approach as the AgentGateway credential broker demo; values shown come from the 2026-12-04 run. |
+
+## Known tradeoffs to state in the write-up
+
+- The actor holds short-lived AWS credentials in memory, and full snapshots capture them until they expire. The actor never holds the JWT, so it can't get credentials for another actor.
+- AgentGateway already has SigV4 signing (`backendAuth: aws`), but it starts from the gateway's own AWS credentials and plain `AssumeRole`, and Substrate's EgressPolicy doesn't expose it. Native exchange is [agent-substrate/substrate#1661](https://github.com/agent-substrate/substrate/issues/1661).
+
+## Gotchas found while building
+
+- `kubectl ate install` (Helm chart default) leaves `atenetRouter.ingressAllowedSPIFFEIDs` empty, which denies all ingress. `kubectl ate proxy` needs `spiffe://cluster.local/ns/ate-system/sa/atenet-client` in it. Changing it on an existing install updates the ConfigMap but needs a router restart.
+- `kubectl ate get egress-policy` exits 0 when the actor has no policy.
+- A `tlsPassthrough` rule requires `ports`.
+- boto3 reads `AWS_DEFAULT_REGION`, not `AWS_REGION`. With no region it calls the global `sts.amazonaws.com` and `<bucket>.s3.amazonaws.com`, and Substrate's DNS filter refuses those names because the policy only allows the regional ones.
+- botocore's container credential provider ignores `AWS_CA_BUNDLE` and uses its bundled `cacert.pem`. The actor image links that file to Substrate's projected trust bundle so the SDK trusts the gateway's certificate for the broker.
+
+- The SDK retries a failed credential fetch, so a refused actor shows up as three `denied` broker events and three CloudTrail events.
+- `aws:SourceIp` only limits what the role's policy grants. `sts GetCallerIdentity` needs no permissions and still works with leaked credentials from anywhere.
+- On kind, the allowed source address is the laptop's public address, shared by everything on that network.
+- Without `--token-file`, every `kubectl ate` command warns that it acts as the shared `ate-client` identity. A token for that ServiceAccount with audience `api.ate-system.svc` (the `api` Service) is the same identity without the warning; `scripts/env.sh` mints one.
+- A backgrounded shell function (`k ... &`, `ate ... &`) leaves `$!` pointing at a subshell, so killing it orphans the real process. The scripts start background `kubectl` and `kubectl-ate` processes directly.
+
+## Log
+
+- 2026-12-02: Project created. Confirmed kagent publishes charts and `kubectl-ate` binaries for v1.0.1; images are tagged `v1.0.1`.
+- 2026-12-02: Milestones 1 through 4 working, and the core of 5: issuer at `https://d3l6degu2gkqs3.cloudfront.net`, broker issuing one session per actor, per-actor S3 prefixes enforced through `${<issuer>:sub}`, and the cross-actor reads and writes denied.
+- 2026-12-02: Milestones 5 and 6. Credentials refreshed when an idle actor's session expired, and survived suspend and resume (same key, no broker call). CloudTrail shows `userName: actor/aws-fed/s3-agent-1` for each exchange. With the role locked to the laptop's /32, the same leaked credentials were denied from a Lambda and still worked from the actor. Added WALKTHROUGH.md, `env.sh`, and `80-reset-demo.sh`, and ran the walkthrough end to end in zsh.
+- 2026-12-04: Replaced `70-demo.sh`, `80-reset-demo.sh`, and WALKTHROUGH.md with `./walkthrough.sh` (status, up, reset, down, proxy, logs, trail, and the walkthrough, one command at a time) and `docs/walkthrough.md`, in the style of the AgentGateway credential broker demo. `check-doc` keeps the two in step. Ran steps 0 through 8 unattended, step 7 with the lock.
+- 2026-12-07: Added `docs/diagrams/` and embedded them in the walkthrough and README.
+- 2026-12-07: Planned milestone 7 (gateway signing) after reading AgentGateway v1.7.0 and v1.8.1 and OpenShell's AWS design. Revised it after enterprise-kagent#974 and Substrate's RFC 8693 `tokenExchange`: the core work is web identity and S3 body handling in AgentGateway, and the configuration surface follows #974. Added the container credential provider explanation and diagrams to the README.

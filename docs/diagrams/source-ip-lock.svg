@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 470" width="1020" height="470" role="img" aria-label="The source IP lock: s3-agent-1's S3 calls leave through the egress gateway and the home router, so they come from your public address. Step 7.3 adds aws:SourceIp equal to that address to the own-prefix policy. The actor keeps working with the same key (7.6). The same credentials pasted into CloudShell, which has an AWS address, list the prefix before the lock (7.2) and get AccessDenied after it (7.5). Your own AWS CLI shares the router's address.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.h{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.grp{fill:none;stroke:#8c959f;stroke-dasharray:6 4}
+.zone{fill:none;stroke:#8c959f;stroke-width:1.5}
+.ln{stroke:#1f2328;stroke-width:1.25;fill:none}.ah{fill:#1f2328}
+.no{fill:#cf222e}.wall{stroke:#cf222e;stroke-width:4}.ok{fill:#1a7f37}
+.crt{fill:#0969da}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
+.box{fill:#161b22;stroke:#656c76}.grp{stroke:#656c76}.zone{stroke:#656c76}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}
+.no{fill:#f85149}.wall{stroke:#f85149}.ok{fill:#3fb950}.crt{fill:#4493f8}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+</defs>
+<rect class="bg" width="1020" height="470"/>
+<text x="20" y="28" class="t">The source IP lock: the same credentials, two addresses (step 7)</text>
+
+<!-- the laptop -->
+<rect class="zone" x="20" y="46" width="490" height="250" rx="10"/>
+<text x="34" y="66" class="n mu">laptop</text>
+
+<rect class="grp" x="36" y="80" width="304" height="110" rx="8"/>
+<text x="48" y="97" class="n mu">kind cluster aws-fed</text>
+<rect class="box" x="48" y="110" width="130" height="56" rx="6"/>
+<text x="113" y="132" text-anchor="middle" class="b">s3-agent-1</text>
+<text x="113" y="150" text-anchor="middle" class="m crt">ASIA…6NFA</text>
+<rect class="box" x="200" y="110" width="128" height="56" rx="6"/>
+<text x="264" y="132" text-anchor="middle" class="b">egress gateway</text>
+<text x="264" y="150" text-anchor="middle" class="n mu">tlsPassthrough</text>
+
+<rect class="box" x="370" y="110" width="124" height="56" rx="6"/>
+<text x="432" y="132" text-anchor="middle" class="b">home router</text>
+<text x="432" y="150" text-anchor="middle" class="n mu">NAT: your address</text>
+
+<rect class="box" x="200" y="222" width="128" height="50" rx="6"/>
+<text x="264" y="243" text-anchor="middle" class="b">your AWS CLI</text>
+<text x="264" y="261" text-anchor="middle" class="n mu">same address</text>
+
+<line class="ln" x1="178" y1="138" x2="200" y2="138" marker-end="url(#a)"/>
+<line class="ln" x1="328" y1="138" x2="370" y2="138" marker-end="url(#a)"/>
+<polyline class="ln" points="328,247 432,247 432,166" marker-end="url(#a)"/>
+
+<!-- AWS -->
+<rect class="zone" x="540" y="46" width="460" height="330" rx="10"/>
+<text x="554" y="66" class="n mu">AWS (us-west-2)</text>
+
+<rect class="box" x="720" y="84" width="264" height="150" rx="6"/>
+<text x="852" y="106" text-anchor="middle" class="b">S3 data bucket</text>
+<text x="732" y="130" class="n">own-prefix allows</text>
+<text x="732" y="148" class="m">actor/aws-fed/${sub}/*</text>
+<text x="732" y="170" class="n">only with</text>
+<text x="732" y="188" class="m">aws:SourceIp = your address/32</text>
+<text x="732" y="210" class="n mu">7.3 adds this, 7.7 removes it.</text>
+<text x="732" y="226" class="n mu">IAM checks it on every request.</text>
+
+<line class="ln" x1="494" y1="138" x2="720" y2="138" marker-end="url(#a)"/>
+<text x="508" y="128" class="h"><tspan class="b">7.6</tspan>  S3 calls, same key</text>
+<text x="508" y="158" class="n ok h">from your address: allowed</text>
+
+<rect class="box" x="560" y="296" width="150" height="56" rx="6"/>
+<text x="635" y="318" text-anchor="middle" class="b">CloudShell</text>
+<text x="635" y="336" text-anchor="middle" class="n mu">an AWS address</text>
+
+<polyline class="ln" points="710,324 852,324 852,236" marker-end="url(#a)"/>
+<line class="wall" x1="836" y1="262" x2="868" y2="262"/>
+<text x="722" y="316" class="h">aws s3 ls, same key</text>
+<text x="876" y="290" class="n ok h"><tspan class="b">7.2</tspan>  before: works</text>
+<text x="876" y="308" class="n no h"><tspan class="b">7.5</tspan>  after:</text>
+<text x="876" y="326" class="n no h">AccessDenied</text>
+
+<!-- the copy -->
+<polyline class="ln" points="113,166 113,320 556,320" marker-end="url(#a)" stroke-dasharray="5 4"/>
+<text x="128" y="312" class="n h">7.1  credentials copied out of the actor, as if they leaked</text>
+
+<text x="20" y="410" class="n mu">aws:SourceIp is the address a request arrives from. The actor's S3 calls come from the allowed address; the same key from anywhere else is denied.</text>
+<text x="20" y="428" class="n mu">GetCallerIdentity still answers from CloudShell: IAM can't deny it, and it grants nothing. On kind, everything behind your router shares the</text>
+<text x="20" y="446" class="n mu">allowed address, and a new network address stops the actor's S3 calls. On a real cluster the allowed address is the egress NAT's.</text>
+</svg>
