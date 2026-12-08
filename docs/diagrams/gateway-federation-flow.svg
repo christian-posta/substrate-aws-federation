@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 900" width="1020" height="900" role="img" aria-label="Gateway federation flow: boto3 in s3-signed-1 signs a PutObject with placeholder keys from its environment. atunnel carries the connection to the egress gateway over mTLS with a worker-for-actor certificate. The S3 https rule sends the request to the signing route, which removes the SDK's signature headers. On the actor's first request, or when its cached credentials are about to expire, the gateway mints an actor JWT for s3-signed-1 through ate-api-server and passes it to STS AssumeRoleWithWebIdentity, which checks it and returns one-hour credentials. The gateway caches them per actor, signs the request with them, and sends it to S3, where the own-prefix policy allows only the actor's prefix. The actor never holds the JWT or the credentials.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.h{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.note{fill:#ffffff;stroke:#8c959f;stroke-dasharray:3 3}
+.grp{fill:#8250df;fill-opacity:.05;stroke:#8250df;stroke-opacity:.5;stroke-dasharray:6 4}
+.ln{stroke:#1f2328;stroke-width:1.25;fill:none}.ret{stroke-dasharray:5 4}.life{stroke:#8c959f;stroke-dasharray:4 5}
+.cr{stroke:#0969da;stroke-width:2;fill:none}.crt{fill:#0969da}.ahc{fill:#0969da}
+.jw{stroke:#8250df;stroke-width:2;fill:none}.jwt{fill:#8250df}.ahj{fill:#8250df}
+.ah{fill:#1f2328}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
+.box{fill:#161b22;stroke:#656c76}.note{fill:#0d1117;stroke:#656c76}.grp{fill:#ab7df8;stroke:#ab7df8}
+.ln{stroke:#e6edf3}.life{stroke:#656c76}.ah{fill:#e6edf3}
+.cr{stroke:#4493f8}.crt{fill:#4493f8}.ahc{fill:#4493f8}
+.jw{stroke:#ab7df8}.jwt{fill:#ab7df8}.ahj{fill:#ab7df8}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+<marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ahc"/></marker>
+<marker id="j" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ahj"/></marker>
+</defs>
+<rect class="bg" width="1020" height="900"/>
+<text x="20" y="28" class="t">Gateway federation: the egress gateway signs for the actor (walkthrough step 10)</text>
+
+<!-- participants -->
+<rect class="box" x="15" y="44" width="150" height="52" rx="6"/>
+<text x="90" y="66" text-anchor="middle" class="b">s3-signed-1</text>
+<text x="90" y="84" text-anchor="middle" class="n mu">boto3, placeholder keys</text>
+<rect class="box" x="185" y="44" width="140" height="52" rx="6"/>
+<text x="255" y="66" text-anchor="middle" class="b">atunnel</text>
+<text x="255" y="84" text-anchor="middle" class="n mu">worker supervisor</text>
+<rect class="box" x="350" y="44" width="150" height="52" rx="6"/>
+<text x="425" y="66" text-anchor="middle" class="b">egress gateway</text>
+<text x="425" y="84" text-anchor="middle" class="n mu">patched AgentGateway</text>
+<rect class="box" x="525" y="44" width="150" height="52" rx="6"/>
+<text x="600" y="66" text-anchor="middle" class="b">ate-api-server</text>
+<text x="600" y="84" text-anchor="middle" class="m mu">MintActorJwt</text>
+<rect class="box" x="695" y="44" width="150" height="52" rx="6"/>
+<text x="770" y="66" text-anchor="middle" class="b">AWS STS</text>
+<text x="770" y="84" text-anchor="middle" class="n mu">us-west-2</text>
+<rect class="box" x="870" y="44" width="130" height="52" rx="6"/>
+<text x="935" y="66" text-anchor="middle" class="b">S3</text>
+<text x="935" y="84" text-anchor="middle" class="n mu">data bucket</text>
+
+<line class="life" x1="90" y1="96" x2="90" y2="848"/>
+<line class="life" x1="255" y1="96" x2="255" y2="848"/>
+<line class="life" x1="425" y1="96" x2="425" y2="848"/>
+<line class="life" x1="600" y1="96" x2="600" y2="848"/>
+<line class="life" x1="770" y1="96" x2="770" y2="848"/>
+<line class="life" x1="935" y1="96" x2="935" y2="848"/>
+
+<!-- 1, 2: out of the actor -->
+<line class="ln" x1="90" y1="150" x2="255" y2="150" marker-end="url(#a)"/>
+<text x="172" y="112" text-anchor="middle" class="h">1  PutObject</text>
+<text x="172" y="127" text-anchor="middle" class="m h">Credential=AKIAPLACEHOLDER…</text>
+<text x="172" y="142" text-anchor="middle" class="n mu h">a worthless signature</text>
+
+<rect class="note" x="12" y="164" width="160" height="60" rx="4"/>
+<text x="24" y="183" class="n">the SDK signs with the</text>
+<text x="24" y="201" class="n">template's placeholder</text>
+<text x="24" y="219" class="n">keys; no credential fetch</text>
+
+<line class="ln" x1="255" y1="206" x2="425" y2="206" marker-end="url(#a)"/>
+<text x="340" y="183" text-anchor="middle" class="h">2  mTLS CONNECT</text>
+<text x="340" y="198" text-anchor="middle" class="n mu h">worker-for-actor cert, s3-signed-1</text>
+
+<rect class="note" x="335" y="220" width="180" height="82" rx="4"/>
+<text x="347" y="239" class="n">https rule for S3: terminate</text>
+<text x="347" y="257" class="n">TLS; route aws-s3-signing</text>
+<text x="347" y="275" class="n">removes the SDK's signature</text>
+<text x="347" y="293" class="n">headers</text>
+
+<!-- 3-6: only when the actor has no cached credentials -->
+<rect class="grp" x="330" y="318" width="540" height="304" rx="8"/>
+<text x="342" y="337" class="n jwt">first request, or a minute before the cached credentials expire</text>
+
+<line class="jw" x1="425" y1="384" x2="600" y2="384" marker-end="url(#j)"/>
+<text x="512" y="361" text-anchor="middle" class="jwt h">3  mint an actor JWT</text>
+<text x="512" y="376" text-anchor="middle" class="n mu h">for s3-signed-1, aud sts.amazonaws.com</text>
+
+<line class="jw ret" x1="600" y1="430" x2="425" y2="430" marker-end="url(#j)"/>
+<text x="512" y="422" text-anchor="middle" class="m jwt h">sub actor/aws-fed/s3-signed-1</text>
+
+<line class="jw" x1="425" y1="486" x2="770" y2="486" marker-end="url(#j)"/>
+<text x="597" y="463" text-anchor="middle" class="jwt h">4  AssumeRoleWithWebIdentity</text>
+<text x="597" y="478" text-anchor="middle" class="n mu h">unsigned; the JWT as is, session aws-fed.s3-signed-1</text>
+
+<rect class="note" x="680" y="500" width="180" height="64" rx="4"/>
+<text x="692" y="519" class="n">signed by the issuer's key ✓</text>
+<text x="692" y="537" class="n">aud sts.amazonaws.com ✓</text>
+<text x="692" y="555" class="n">sub like <tspan class="m">actor/aws-fed/*</tspan> ✓</text>
+
+<line class="cr ret" x1="770" y1="604" x2="425" y2="604" marker-end="url(#c)"/>
+<text x="597" y="581" text-anchor="middle" class="crt h">5  credentials, 1 hour</text>
+<text x="597" y="596" text-anchor="middle" class="n mu h">cached in the gateway for s3-signed-1</text>
+
+<!-- 6, 7: S3 -->
+<line class="cr" x1="425" y1="690" x2="935" y2="690" marker-end="url(#c)"/>
+<text x="680" y="652" text-anchor="middle" class="crt h">6  PutObject <tspan class="m">actor/aws-fed/s3-signed-1/notes.txt</tspan></text>
+<text x="680" y="667" text-anchor="middle" class="m h">Credential=ASIA…, X-Amz-Security-Token</text>
+<text x="680" y="682" text-anchor="middle" class="n mu h">signed by the gateway, over the payload hash the SDK declared</text>
+
+<rect class="note" x="862" y="704" width="138" height="46" rx="4"/>
+<text x="931" y="723" text-anchor="middle" class="n">own-prefix:</text>
+<text x="931" y="741" text-anchor="middle" class="m">bucket/${sub}/* ✓</text>
+
+<line class="ln ret" x1="935" y1="800" x2="90" y2="800" marker-end="url(#a)"/>
+<text x="512" y="792" text-anchor="middle" class="h">7  200, back through the gateway and atunnel</text>
+
+<text x="20" y="872" class="n mu">Purple: the actor JWT. Blue: AWS credentials. Both stay in the gateway; the actor only ever has the placeholders, so it has nothing worth copying.</text>
+<text x="20" y="890" class="n mu">Same trust as broker federation: one role for every actor, the JWT's sub names the session and, through ${sub}, the only prefix it can reach.</text>
+</svg>

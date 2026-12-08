@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Adds or removes the egress gateway's S3 signing route (docs/gateway-signing.md)
+# Adds or removes the egress gateway's S3 signing route (docs/gateway-federation.md)
 # in ConfigMap atenet-egress-agentgateway-config, then restarts atenet-egress.
-#   off           the configuration Substrate shipped
-#   static        phase 1: stock AgentGateway signs with one-hour credentials for
-#                 the test role (scripts/71-gateway-signing-aws.sh), shared by every actor
-#   web-identity  phase 2: patched AgentGateway mints each actor's JWT and signs with
-#                 credentials from AssumeRoleWithWebIdentity on the actor role
+#   off             the configuration Substrate shipped
+#   shared-session  the experiment in walkthrough step 9: stock AgentGateway signs every
+#                   actor's requests with one hour of credentials for one test role
+#                   (scripts/71-shared-session-role.sh)
+#   web-identity    gateway federation, walkthrough step 10: patched AgentGateway mints
+#                   each actor's JWT and signs with that actor's credentials from
+#                   AssumeRoleWithWebIdentity on the actor role
 # The route matches the S3 hosts, keeps substrateEgress (actor authorization and
 # the egress policy still apply), removes the SDK's signature headers, and adds
 # backendAuth. Running kubectl ate install again puts the shipped configuration back.
@@ -32,11 +34,9 @@ case "${mode}" in
   off)
     cp "${orig}" "${out}"
     ;;
-  static)
-    role_arn="$(stack_output "${GATEWAY_SIGNING_STACK}" TestSigningRoleArn)"
-    [[ "${role_arn}" == arn:* ]] || die "no test role; run scripts/71-gateway-signing-aws.sh"
+XX
     log "Assuming ${role_arn} for one hour"
-    creds="$(aws sts assume-role --role-arn "${role_arn}" --role-session-name egress-gateway-phase1 \
+    creds="$(aws sts assume-role --role-arn "${role_arn}" --role-session-name egress-gateway-shared \
       --duration-seconds 3600 --query Credentials --output json)"
     auth="$(jq -c --arg region "${AWS_REGION}" \
       '{aws: {accessKeyId: .AccessKeyId, secretAccessKey: .SecretAccessKey, sessionToken: .SessionToken, region: $region, serviceName: "s3"}}' \
@@ -50,7 +50,7 @@ case "${mode}" in
       '{aws: {region: $region, serviceName: "s3", substrateWebIdentity: {roleArn: $role, audiences: ["sts.amazonaws.com"]}}}')"
     ;;
   *)
-    die "usage: $0 off|static|web-identity"
+    die "usage: $0 off|shared-session|web-identity"
     ;;
 esac
 

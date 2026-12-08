@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds AgentGateway with this POC's patches (patches/*.patch, phase 2 of
-# docs/gateway-signing.md) and pushes it to the kind registry. Prints the image
+# Builds AgentGateway with this POC's patches for gateway federation (patches/*.patch,
+# docs/gateway-federation.md) and pushes it to the kind registry. Prints the image
 # for scripts/70-agentgateway.sh:
 #   AGW_IMAGE="$(scripts/73-build-agentgateway.sh | tail -1)" scripts/70-agentgateway.sh
 # AGW_SRC is an AgentGateway checkout with the patches applied; to make one:

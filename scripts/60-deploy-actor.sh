@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds and pushes the actor image, creates the WorkerPool and atespace, and
 # creates an ActorTemplate. Creates no actors; the walkthrough does that.
-#   TEMPLATE=s3-agent         the broker approach (manifests/actor-template.yaml.tmpl), the default
-#   TEMPLATE=s3-agent-signed  gateway signing (manifests/actor-template-signed.yaml.tmpl)
+#   TEMPLATE=s3-agent         broker federation (manifests/actor-template.yaml.tmpl), the default
+#   TEMPLATE=s3-agent-signed  gateway federation (manifests/actor-template-signed.yaml.tmpl)
 source "$(dirname "$0")/lib.sh"
 
 TEMPLATE="${TEMPLATE:-s3-agent}"

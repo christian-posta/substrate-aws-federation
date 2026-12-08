@@ -1,16 +1,17 @@
-# Phase 1 of docs/gateway-signing.md: a role whose temporary credentials the
-# egress gateway signs S3 requests with, configured by hand. Principals in this
-# account may assume it, if their own policy allows; its permissions cover one
-# prefix of the data bucket. Phase 2 signs with the actor role instead.
+# The shared-session experiment (walkthrough step 9): a role whose temporary
+# credentials stock AgentGateway signs every actor's S3 requests with. Principals
+# in this account may assume it, if their own policy allows; its permissions cover
+# one prefix of the data bucket. Gateway federation (step 10) signs with each
+# actor's session of the actor role instead.
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Substrate actor AWS federation POC, gateway signing test role (phase 1)
+Description: Substrate actor AWS federation POC, shared-session test role (walkthrough step 9)
 
 Parameters:
   DataBucketName:
     Type: String
 
 Resources:
-  TestSigningRole:
+  SharedSessionRole:
     Type: AWS::IAM::Role
     Properties:
       MaxSessionDuration: 3600
@@ -39,5 +40,5 @@ Resources:
                     s3:prefix: "gateway-signed/*"
 
 Outputs:
-  TestSigningRoleArn:
-    Value: !GetAtt TestSigningRole.Arn
+  SharedSessionRoleArn:
+    Value: !GetAtt SharedSessionRole.Arn

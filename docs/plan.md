@@ -2,6 +2,8 @@
 
 Goal: show an Agent Substrate Actor calling AWS (S3) with credentials that AWS issues to that Actor's own identity, through OIDC federation with Substrate's actor JWT issuer. Substrate runs on kind; AWS sits only on the trust side.
 
+Milestones 1 to 6 build broker federation: a broker in AWS exchanges the actor's JWT, and the actor's SDK signs. Milestone 7 builds gateway federation: the egress gateway exchanges and signs, and the actor holds only placeholders.
+
 ## Milestones
 
 - [x] **1. Cluster and Substrate.** kind cluster `aws-fed` with the pod certificate feature gates; Substrate v1.0.1 installed from the kagent Helm charts with `kubectl ate install`; RS256 actor JWT pool.
@@ -10,7 +12,7 @@ Goal: show an Agent Substrate Actor calling AWS (S3) with credentials that AWS i
 - [x] **4. Actor.** Python + boto3 image, ActorTemplate, EgressPolicy with an `https` rule for the broker (actor JWT injected into `Authorization`) and a `tlsPassthrough` rule for S3.
 - [x] **5. Demo.** Two actors; each writes and reads its own prefix; actor 2 is denied actor 1's prefix. Also the failure cases (no egress policy, other atespace, forged JWT), credentials surviving suspend and resume, refresh after expiry, and CloudTrail showing the `AssumeRoleWithWebIdentity` subject. `./walkthrough.sh` runs it all; [walkthrough.md](walkthrough.md) explains each command.
 - [x] **6. Hardening.** Optional `aws:SourceIp` condition on the role (`ALLOWED_SOURCE_CIDR`), so credentials that leave the actor don't work from elsewhere. Verified with a throwaway Lambda as the "elsewhere"; the walkthrough uses CloudShell.
-- [ ] **7. Gateway signing.** The egress gateway signs AWS requests for the actor, so the actor holds only placeholder keys. Plan, phases, and status: [gateway-signing.md](gateway-signing.md). The broker stays as the "today" baseline. Phase 2 (per-actor web identity in a patched AgentGateway) works; walkthrough steps 9 and 10 run it.
+- [ ] **7. Gateway federation.** The egress gateway exchanges each actor's JWT for AWS credentials and signs the actor's S3 requests, so the actor holds only placeholder keys. Explained in [gateway-federation.md](gateway-federation.md); status and remaining phases in [gateway-federation-plan.md](gateway-federation-plan.md). Broker federation stays as the baseline. Gateway federation works with a patched AgentGateway (walkthrough step 10); the stock AgentGateway experiment (step 9) waits for an AWS session, and phases 3 and 4 haven't started.
 
 ## Decisions
 
@@ -24,12 +26,13 @@ Goal: show an Agent Substrate Actor calling AWS (S3) with credentials that AWS i
 | Broker as a Lambda function URL | Public HTTPS with no cluster ingress. |
 | `aws:SourceIp` off by default | The walkthrough shows leaked credentials working first, then locks them. The condition is left out entirely when `ALLOWED_SOURCE_CIDR` is empty, because `IpAddress` fails when the key is missing (for example, through a VPC endpoint). |
 | 3600s role sessions | botocore refreshes container credentials once fewer than 15 minutes remain, so 900s sessions made it call the broker on every API call. |
-| Diagrams: hand-written SVG in `docs/diagrams/` | Five at the start of walkthrough steps 1, 3, 5, 6, and 7, plus the container credential provider on ECS, EKS Pod Identity, and here (README only; the flow is in the README too): components and trust, the credential flow, which check stops each attempt, the key across suspend and refresh, and the source IP lock. Plain SVG renders on GitHub and in editors with no build step, and switches colors with `prefers-color-scheme`. Same approach as the AgentGateway credential broker demo; values shown come from the 2026-12-04 run. |
+| Diagrams: hand-written SVG in `docs/diagrams/` | Five at the start of walkthrough steps 1, 3, 5, 6, and 7, plus the container credential provider on ECS, EKS Pod Identity, and here (README only; the flow is in the README too): components and trust, the credential flow, which check stops each attempt, the key across suspend and refresh, and the source IP lock. Plain SVG renders on GitHub and in editors with no build step, and switches colors with `prefers-color-scheme`. Same approach as the AgentGateway credential broker demo; values shown come from the 2026-12-04 run. `gateway-federation-flow.svg` (README, step 10, and gateway-federation.md) is the gateway federation counterpart of the credential flow. |
 
 ## Known tradeoffs to state in the write-up
 
 - The actor holds short-lived AWS credentials in memory, and full snapshots capture them until they expire. The actor never holds the JWT, so it can't get credentials for another actor.
-- AgentGateway already has SigV4 signing (`backendAuth: aws`), but it starts from the gateway's own AWS credentials and plain `AssumeRole`, and Substrate's EgressPolicy doesn't expose it. Native exchange is [agent-substrate/substrate#1661](https://github.com/agent-substrate/substrate/issues/1661).
+- Gateway federation removes the credentials from the actor, but needs an AgentGateway patch and a hand-edited gateway configuration, and presigned URLs stop working. See [gateway-federation.md](gateway-federation.md).
+- Substrate's issue for native AWS exchange is [agent-substrate/substrate#1661](https://github.com/agent-substrate/substrate/issues/1661).
 
 ## Gotchas found while building
 
@@ -54,3 +57,4 @@ Goal: show an Agent Substrate Actor calling AWS (S3) with credentials that AWS i
 - 2026-12-07: Added `docs/diagrams/` and embedded them in the walkthrough and README.
 - 2026-12-07: Planned milestone 7 (gateway signing) after reading AgentGateway v1.7.0 and v1.8.1 and OpenShell's AWS design. Revised it after enterprise-kagent#974 and Substrate's RFC 8693 `tokenExchange`: the core work is web identity and S3 body handling in AgentGateway, and the configuration surface follows #974. Added the container credential provider explanation and diagrams to the README.
 - 2026-12-07: AgentGateway v1.8.1 in the egress gateway and router; the broker walkthrough works on it. Phase 2 of gateway signing works end to end with a patch on AgentGateway `main` (`patches/`): actors with placeholder keys, the gateway exchanging each actor's JWT at `AssumeRoleWithWebIdentity`, per-actor sessions and prefixes, large and multipart uploads. Walkthrough steps 9 and 10. Phase 1's run waits for an AWS session.
+- 2026-12-08: Named the two approaches broker federation and gateway federation. Added `docs/gateway-federation.md` (what it is, why, how it works, what we built and proved) with a flow diagram, and cut the plan down to status and phases as `docs/gateway-federation-plan.md`. Renamed the phase 1 pieces after what they test: `scripts/71-shared-session-role.sh`, `aws/shared-session-role.yaml`, and `scripts/72-gateway-config.sh shared-session`.

@@ -2,11 +2,23 @@
 
 An Agent Substrate Actor calls S3 with credentials AWS issued to that Actor's own identity. AWS verifies a JWT that Substrate minted for the Actor, through an IAM OIDC provider that trusts Substrate's issuer. Substrate runs on a local kind cluster; nothing in AWS can reach the cluster.
 
-`./walkthrough.sh` sets the POC up and walks through it one command at a time (see "Run it"). [docs/walkthrough.md](docs/walkthrough.md) has every command with a fuller explanation, and [docs/plan.md](docs/plan.md) the milestones, decisions, and problems found along the way.
+The POC shows two ways to do it, named after where the AWS token exchange happens:
 
-This is how it can be done today, with Substrate v1.0.1 as released: a small broker trades the actor's JWT for AWS credentials, and the actor's SDK signs its own requests. [docs/gateway-signing.md](docs/gateway-signing.md) is the plan for the alternative, where the egress gateway signs for the actor and the actor holds no AWS credentials.
+| | Broker federation | Gateway federation |
+|---|---|---|
+| Who calls STS `AssumeRoleWithWebIdentity` | a small broker (Lambda) in AWS | Substrate's egress gateway (AgentGateway) |
+| What the actor holds | real AWS credentials, valid for up to an hour | placeholder keys only |
+| Who signs S3 requests | the actor's SDK | the egress gateway |
+| What AWS sees per actor | its own session, `aws-fed.s3-agent-1` | the same, `aws-fed.s3-signed-1` |
+| What it needs | Substrate v1.0.1 and AgentGateway as released | an AgentGateway patch (`patches/`) |
+| Explained in | this README | [docs/gateway-federation.md](docs/gateway-federation.md) |
+| Walkthrough | steps 1 to 8 | step 10 (step 9 is an experiment for it) |
 
-## How it works
+Broker federation is how it can be done today. Gateway federation is the alternative this POC proves out: the actor never holds anything worth copying. Both use the same issuer, OIDC provider, role, and per-actor prefixes, and both can run side by side on the same gateway.
+
+`./walkthrough.sh` sets the POC up and walks through it one command at a time (see "Run it"). [docs/walkthrough.md](docs/walkthrough.md) has every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation.
+
+## Broker federation
 
 ![Credential flow: the SDK calls the broker with a placeholder; the gateway replaces it with the actor's JWT; the broker trades it with STS for one-hour credentials; S3 calls pass through and own-prefix allows only the actor's prefix](docs/diagrams/credential-flow.svg)
 
@@ -125,7 +137,15 @@ The broker is `broker/app.py`, an 86-line Python Lambda function behind a public
 - **What it does:** it reads the JWT from `Authorization` and calls `AssumeRoleWithWebIdentity` with it. It names the session after the JWT's `sub` and asks for one hour. It returns the credentials, or STS's error as a 403. It decodes the JWT's claims only to name the session and to log. It doesn't verify them: STS does.
 - **When it's called:** when the SDK first needs credentials, then again once fewer than 15 minutes remain, so about every 45 minutes per actor. S3 calls never go through it.
 - **What it holds:** nothing worth stealing. `AssumeRoleWithWebIdentity` needs no AWS credentials, and the broker's own role only writes CloudWatch logs. The URL needs no authentication, because a caller gets credentials only with a JWT that STS accepts. Only the egress gateway can get one, and only for the actor whose connection it carries. Step 5 of the walkthrough tries a missing JWT, a forged one, and an actor from another atespace.
-- **What it doesn't solve:** the actor holds AWS credentials in memory for up to an hour, and they work wherever they're copied to. Step 7 of the walkthrough locks them to the egress address. Milestone 7 in [docs/plan.md](docs/plan.md) would move the exchange and the signing into a proxy in the request path, so the actor would hold no AWS credentials.
+- **What it doesn't solve:** the actor holds AWS credentials in memory for up to an hour, and they work wherever they're copied to. Step 7 of the walkthrough locks them to the egress address. Gateway federation removes them from the actor.
+
+## Gateway federation
+
+![Gateway federation flow: the SDK signs with placeholder keys; the gateway removes that signature, mints the actor's JWT, exchanges it at STS for one-hour credentials it caches per actor, and signs the request with them](docs/diagrams/gateway-federation-flow.svg)
+
+The egress gateway does the broker's job and the SDK's signing. The actor's template sets placeholder AWS keys, so its SDK signs with worthless keys and never fetches credentials. The actor's egress policy has an `https` rule for S3, so the gateway terminates TLS. A signing route in the gateway removes the SDK's signature. It mints the actor's JWT, trades it at STS `AssumeRoleWithWebIdentity` for that actor's credentials, caches them per actor, and signs the request with them. AWS sees the same per-actor sessions as with the broker.
+
+Stock AgentGateway can't do this, so the POC patches it in two ways: per-actor web identity credentials, and signing the payload hash the SDK declares so large uploads stream through. Presigned URLs stop working, because the client has no real secret. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in full: why, how, what we built, and what we proved.
 
 ## Run it
 
@@ -137,7 +157,7 @@ One script manages the POC and walks through it:
 |---|---|
 | `./walkthrough.sh status` | what is deployed and running, and what is missing |
 | `./walkthrough.sh up` | create whatever is missing, then status (about 20 minutes from nothing, most of it CloudFront) |
-| `./walkthrough.sh` | the walkthrough, one command at a time (`--list`, `--help`): steps 1 to 8 are the broker approach, steps 9 and 10 gateway signing |
+| `./walkthrough.sh` | the walkthrough, one command at a time (`--list`, `--help`): steps 1 to 8 are broker federation, steps 9 and 10 gateway federation |
 | `./walkthrough.sh 5-` | start at step 5 |
 | `./walkthrough.sh --yes` | run it unattended, skipping the long steps and the CloudShell ones (`--yes --all` runs the long ones too) |
 | `./walkthrough.sh reset` | back to the starting point: stop the proxies, delete the actors, remove the source IP lock |
@@ -158,11 +178,11 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | `scripts/30-install-substrate.sh` | RS256 JWT pool, then `kubectl ate install` with the issuer set |
 | `scripts/40-publish-issuer.sh` | copies the discovery document and key set to the issuer bucket and checks them; rerun after a key rotation |
 | `scripts/50-aws-federation.sh` | IAM OIDC provider, actor role, data bucket, and broker Lambda (`aws/federation.yaml.tmpl`, `broker/app.py`); `ALLOWED_SOURCE_CIDR` adds the source IP lock |
-| `scripts/60-deploy-actor.sh` | builds the actor image, creates the WorkerPool, atespace, and an ActorTemplate: `s3-agent` (the broker), or `s3-agent-signed` with `TEMPLATE=s3-agent-signed` (gateway signing); `REPLACE=1` recreates it |
+| `scripts/60-deploy-actor.sh` | builds the actor image, creates the WorkerPool, atespace, and an ActorTemplate: `s3-agent` (broker federation), or `s3-agent-signed` with `TEMPLATE=s3-agent-signed` (gateway federation); `REPLACE=1` recreates it |
 | `scripts/70-agentgateway.sh` | sets the egress gateway's and router's AgentGateway to `AGW_IMAGE` (v1.8.1 by default; Substrate v1.0.1 ships v1.7.0) |
-| `scripts/71-gateway-signing-aws.sh` | the phase 1 test role (`aws/gateway-signing.yaml`) |
-| `scripts/72-gateway-config.sh off\|static\|web-identity` | the egress gateway's S3 signing route: none, the test role's credentials (phase 1), or each actor's web identity (phase 2, patched AgentGateway); validates before applying |
-| `scripts/73-build-agentgateway.sh` | builds AgentGateway with `patches/` from a checkout (`AGW_SRC`) and pushes it to the kind registry |
+| `scripts/71-shared-session-role.sh` | the role for step 9's shared-session experiment (`aws/shared-session-role.yaml`) |
+| `scripts/72-gateway-config.sh off\|shared-session\|web-identity` | the egress gateway's S3 signing route: none, one shared session of the test role (step 9), or each actor's web identity (gateway federation, step 10, patched AgentGateway); validates before applying |
+| `scripts/73-build-agentgateway.sh` | builds AgentGateway with the gateway federation patches (`patches/`) from a checkout (`AGW_SRC`) and pushes it to the kind registry |
 | `scripts/90-teardown.sh` | deletes the cluster and the stacks (`kind` or `aws` for one side); `walkthrough.sh down` calls it |
 | `scripts/env.sh` | prints the shell settings the walkthrough's commands use |
 | `scripts/lib.sh` | shared names and helpers |
@@ -172,11 +192,11 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | Path | What |
 |---|---|
 | `walkthrough.sh` | status, setup, reset, teardown, and the walkthrough |
-| `docs/` | the walkthrough, the plan, and the diagrams it uses (`docs/diagrams/`) |
+| `docs/` | the walkthrough, gateway federation and its plan, the overall plan, and the diagrams (`docs/diagrams/`) |
 | `scripts/` | setup and teardown, called by `walkthrough.sh` |
 | `aws/` | CloudFormation templates |
-| `broker/` | credentials broker (Lambda) |
+| `broker/` | credentials broker for broker federation (Lambda) |
 | `actor/` | demo actor image |
 | `manifests/` | Substrate resources for the demo |
-| `patches/` | AgentGateway patches for gateway signing (phase 2), on upstream `main` |
+| `patches/` | AgentGateway patches for gateway federation, on upstream `main` |
 | `.state/` | generated config, fetched documents, proxy logs, the `ate-client` token (git-ignored) |
