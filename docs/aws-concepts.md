@@ -1,0 +1,123 @@
+# AWS concepts used here
+
+This POC depends on a handful of AWS pieces. This page defines each one and goes into the detail this POC needs, with the real values from the walkthrough. If you know IAM federation, skip to [how the two approaches use them](#how-the-two-approaches-use-them).
+
+## Who AWS trusts
+
+- **IAM OIDC identity provider.** An IAM resource that tells AWS to trust JWTs from one issuer. It holds the issuer URL and a list of allowed audiences (`ClientIdList`). This POC's provider is `arn:aws:iam::606469916935:oidc-provider/d3l6degu2gkqs3.cloudfront.net`, with audience `sts.amazonaws.com` (walkthrough 1.3). When STS gets a JWT from this issuer, it fetches the issuer's discovery document (`/.well-known/openid-configuration`) and key set (`jwks_uri`) and checks the signature. AWS must reach both over HTTPS with a publicly trusted certificate. Substrate's `ate-idp-server` serves them inside the cluster, so `scripts/40-publish-issuer.sh` copies them to S3 behind CloudFront. Nothing in AWS calls the cluster.
+- **IAM role.** An AWS identity with permissions but no password or long-term keys. Something has to *assume* it to use it. A role has two policies:
+  - its **trust policy**, who may assume it and how;
+  - its **permissions policy**, what a session of the role may do.
+
+  This POC has one role for every actor, `substrate-aws-fed-federation-ActorRole-aUT6u80ByLev`, with `MaxSessionDuration: 3600`.
+- **Trust policy conditions on the JWT.** For a role assumed with a web identity, the trust policy names the OIDC provider as a `Federated` principal. It can test the JWT's claims through condition keys named after the issuer host. The actor role's trust policy (walkthrough 1.4):
+
+  ```json
+  "Principal": {"Federated": "arn:aws:iam::606469916935:oidc-provider/d3l6degu2gkqs3.cloudfront.net"},
+  "Action": "sts:AssumeRoleWithWebIdentity",
+  "Condition": {
+    "StringEquals": {"d3l6degu2gkqs3.cloudfront.net:aud": "sts.amazonaws.com"},
+    "StringLike":   {"d3l6degu2gkqs3.cloudfront.net:sub": "actor/aws-fed/*"}
+  }
+  ```
+
+  Substrate sets `sub` to `actor/<atespace>/<name>`, so any actor in atespace `aws-fed` may assume the role and no other actor may (walkthrough 5.4).
+- **Policy variables.** A permissions policy can include a value from the caller's session, written `${...}`, and AWS fills it in for each request. A web identity session carries the JWT's `sub` as `${d3l6degu2gkqs3.cloudfront.net:sub}`. The actor role's permissions use it to limit each session to its own prefix:
+
+  ```
+  arn:aws:s3:::<bucket>/${d3l6degu2gkqs3.cloudfront.net:sub}/*     →  actor/aws-fed/s3-agent-1/*
+  ```
+
+  That's why one role serves every actor. The role decides what kind of access, and the JWT's `sub` decides where.
+- **`aws:SourceIp`.** A global condition key: the public address a request came from. Walkthrough step 7 adds it to the role's permissions so copied credentials work only from the cluster's egress address. It limits only what the policy grants: `sts:GetCallerIdentity` needs no permission, so it still works from anywhere. It's also absent for requests through a VPC endpoint, which is why the POC leaves the condition out entirely unless `ALLOWED_SOURCE_CIDR` is set.
+
+## Getting credentials: STS
+
+- **STS (Security Token Service).** The AWS service that hands out temporary credentials. The POC uses the regional endpoint, `sts.us-west-2.amazonaws.com`.
+- **Temporary credentials.** What assuming a role returns: an access key ID, a secret access key, a session token, and an expiration time. A temporary access key ID starts with `ASIA`; a long-term IAM user key starts with `AKIA`. Gateway federation's placeholder, `AKIAPLACEHOLDER00000`, only has to look like a key to the SDK. The secret key never travels on the wire; the session token does (see SigV4).
+- **Role session and session name.** One set of temporary credentials is a *role session*. The caller names it when it assumes the role (2 to 64 characters from `[\w+=,.@-]`). The name appears in the session's ARN, and so in every error and CloudTrail entry for calls made with it:
+
+  ```
+  arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-signed-2
+  ```
+
+  Both approaches name the session `<atespace>.<actor>`, so an `AccessDenied` says which actor was refused (walkthrough 3.3, 10.6).
+- **`AssumeRoleWithWebIdentity`.** The STS call at the center of this POC. It trades a JWT for a role session. The request carries the role ARN, a session name, the JWT, and optionally a duration (900 seconds up to the role's `MaxSessionDuration`). STS checks:
+  1. the JWT's `iss` matches an OIDC provider in the role's account;
+  2. the signature, against the issuer's key set;
+  3. `exp`, and `aud` against the provider's audiences;
+  4. the role's trust policy, including the `sub` and `aud` conditions.
+
+  Then it returns temporary credentials. The call is **unsigned**: the caller needs no AWS credentials, only a JWT that passes those checks. That's what lets the broker hold no credentials, and the egress gateway too. It also means anyone who holds a valid JWT can make the call, which is why the actor never holds one.
+- **`AssumeRole`.** The ordinary way to assume a role. Unlike `AssumeRoleWithWebIdentity`, the caller signs it with AWS credentials it already has, and the role's trust policy names AWS principals. The POC uses it only in step 9's shared-session experiment: `scripts/72-gateway-config.sh shared-session` runs `aws sts assume-role` with your own AWS session, and the test role trusts any principal in the account.
+- **`GetCallerIdentity`.** Returns the ARN of whoever signed the request. It needs no permissions. The actor's `/whoami` route uses it to show which session the SDK holds.
+
+## Calling AWS: signing
+
+- **SigV4 (Signature Version 4).** How every AWS API request proves who sent it. The signer derives a key from the secret key, the date, the region, and the service. With that key it signs a canonical form of the request: the method, the path and query, the headers it chose, and a hash of the body. The request carries:
+
+  | Header | Holds |
+  |---|---|
+  | `Authorization` | `AWS4-HMAC-SHA256 Credential=<key ID>/<date>/<region>/<service>/aws4_request, SignedHeaders=…, Signature=…` |
+  | `X-Amz-Date` | the signing time; AWS rejects requests too far from it |
+  | `X-Amz-Security-Token` | the session token, for temporary credentials |
+  | `X-Amz-Content-SHA256` | the body's hash, or a word saying it isn't signed (S3 only, below) |
+
+  AWS recomputes the signature with its copy of the secret. Every request has a different signature, so no fixed header can stand in for one. That's why the egress gateway can't simply add a credential the way it adds a bearer token. Either the actor's SDK signs with real credentials (broker federation), or the gateway removes the SDK's signature and signs again (gateway federation). A real capture is in the README's [container credential provider](../README.md#the-container-credential-provider) section.
+- **`X-Amz-Content-SHA256`.** S3 requires it on every request. It holds one of:
+  - the hex SHA-256 of the body, so the body is signed;
+  - `UNSIGNED-PAYLOAD`, so the body isn't signed. boto3 sends this by default over HTTPS, where TLS already protects the body;
+  - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, for an unsigned body sent in chunks, with a checksum at the end;
+  - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and similar, where every chunk carries its own signature chained from the signing key.
+
+  The signature covers this header, so the signer has to sign the value the request actually carries. Gateway federation's second AgentGateway change is about exactly this. It signs the declared value and refuses the chunk-signed forms, since those need the client's key for every chunk.
+- **Presigned URL.** A SigV4 signature in the query string (`X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Signature`, …) instead of headers, so anyone can use the URL until it expires, without credentials. The client computes it locally with the secret key. In gateway federation the client's secret is a placeholder, so presigned URLs don't work (walkthrough 10.8).
+
+## The SDK's side
+
+- **Credential chain.** The order in which an AWS SDK looks for credentials. For boto3, environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) come first. Later come profiles, a web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the container credential provider, and finally the EC2 instance metadata service (IMDS). The first source that answers wins.
+  - Broker federation sets no keys, so boto3 reaches the container credential provider.
+  - Gateway federation sets placeholder keys, so boto3 stops at the environment and never fetches anything.
+  - Neither uses the web identity token file, because the actor never has a JWT to put in it.
+- **Container credential provider.** The step of the chain that fetches credentials from a URL: `AWS_CONTAINER_CREDENTIALS_FULL_URI`, with `AWS_CONTAINER_AUTHORIZATION_TOKEN` as the `Authorization` header. ECS and EKS Pod Identity use it. Broker federation points it at the broker. The README [explains it with real requests](../README.md#the-container-credential-provider).
+- **Region.** boto3 reads `AWS_DEFAULT_REGION`, not `AWS_REGION`. Without a region it calls global endpoints (`sts.amazonaws.com`, `<bucket>.s3.amazonaws.com`), which the actors' egress policies don't allow. Both templates set `AWS_DEFAULT_REGION=us-west-2`.
+
+## S3
+
+- **Bucket and keys.** The data bucket is `substrate-aws-fed-federation-databucket-v6zeoyhjlv99`. Each actor's objects live under `actor/<atespace>/<name>/`, which is the JWT's `sub`, so `${…:sub}` in the policy matches it. Step 9's experiment writes under `gateway-signed/` instead, the only prefix its test role reaches.
+- **Virtual-hosted addressing.** boto3 puts the bucket in the host name: `<bucket>.s3.us-west-2.amazonaws.com`. The egress policies match it with `*.s3.us-west-2.amazonaws.com`. A broker federation actor has a `tlsPassthrough` rule for that host; a gateway federation actor has an `https` rule.
+- **`ListBucket` and `s3:prefix`.** Listing is an action on the bucket, not on keys. The role allows it only when the request's `prefix` parameter matches `${…:sub}/*`, so an actor can list only its own prefix.
+- **Multipart upload.** Large objects go up in parts: `CreateMultipartUpload`, then each part (at least 5 MiB, except the last), then `CompleteMultipartUpload`. `s3:PutObject` covers all of them. Walkthrough 10.7 uses it to show that gateway federation streams large bodies.
+
+## Audit: CloudTrail
+
+- **CloudTrail.** AWS's audit log. Event history keeps the account's management events, including every `AssumeRoleWithWebIdentity`, for 90 days with no setup. For those events:
+  - `userIdentity.userName` is the JWT's `sub`;
+  - `responseElements` has the provider, the audience, and the new session's access key ID;
+  - `sourceIPAddress` is whoever made the call: the Lambda for broker federation, the cluster's egress address for gateway federation.
+
+  `./walkthrough.sh trail` lists these events. S3 object calls (`GetObject`, `PutObject`) are data events, which CloudTrail doesn't record unless a trail is set up for them. The POC doesn't set one up. To see which actor made each S3 call, it relies on the session's access key ID, or, in gateway federation, on the gateway's own log.
+
+## AWS infrastructure in the POC
+
+- **CloudFormation stacks**, one per concern:
+  - `substrate-aws-fed-issuer`: the S3 bucket and CloudFront distribution that publish the issuer;
+  - `substrate-aws-fed-federation`: the OIDC provider, the actor role, the data bucket, and the broker;
+  - `substrate-aws-fed-shared-session`: step 9's test role.
+- **CloudFront.** Serves the issuer's discovery document and key set from S3 at `https://d3l6degu2gkqs3.cloudfront.net`, with a public certificate and no domain needed. Substrate's issuer URL can't have a path, so a bare host is required.
+- **Lambda function URL.** A public HTTPS endpoint for one Lambda function, with no API Gateway. The broker's URL has `AuthType: NONE`: it answers only with credentials STS issued for a valid JWT, so the URL needs no protection of its own. Gateway federation doesn't use it.
+
+## How the two approaches use them
+
+| | Broker federation | Gateway federation |
+|---|---|---|
+| OIDC provider, actor role, trust policy, `${sub}` | used | the same, unchanged |
+| Who calls `AssumeRoleWithWebIdentity` | the broker Lambda | the egress gateway |
+| Who holds the temporary credentials | the actor's SDK, in memory | the gateway, cached per actor |
+| How boto3 gets credentials | container credential provider → broker | environment: placeholder `AKIA…` keys |
+| Who signs with SigV4 | the actor's SDK | the gateway, after removing the SDK's signature |
+| `X-Amz-Content-SHA256` | the SDK's value, signed by the SDK | the SDK's value, signed by the gateway |
+| Presigned URLs | work | don't |
+| `aws:SourceIp` lock | limits copied credentials to the egress address | not needed: the actor has nothing to copy |
+| CloudTrail `sourceIPAddress` of the exchange | the Lambda | the cluster's egress address |
+| Egress rule for S3 | `tlsPassthrough` | `https` |

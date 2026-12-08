@@ -2,7 +2,7 @@
 
 In gateway federation, Substrate's egress gateway (AgentGateway, in `atenet-egress`) does the AWS federation for the actor. It exchanges the actor's JWT for AWS credentials and signs each S3 request with them. The actor holds only placeholder keys.
 
-It works end to end on Substrate v1.0.1 with a patched AgentGateway (upstream `main` plus `patches/`). Walkthrough step 10 runs it. The README explains [broker federation](../README.md#broker-federation), the approach that works today with released versions. This page assumes you've read it. [gateway-federation-plan.md](gateway-federation-plan.md) has the status, the remaining phases, and the research behind them.
+It works end to end on Substrate v1.0.1 with a patched AgentGateway (upstream `main` plus `patches/`). Walkthrough step 10 runs it. The README explains [broker federation](../README.md#broker-federation), the approach that works today with released versions. This page assumes you've read it. [aws-concepts.md](aws-concepts.md) defines the AWS pieces both approaches use. [gateway-federation-plan.md](gateway-federation-plan.md) has the status, the remaining phases, and the research behind them.
 
 ## Why
 

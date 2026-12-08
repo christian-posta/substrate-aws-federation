@@ -16,6 +16,8 @@ The POC shows two ways to do it, named after where the AWS token exchange happen
 
 Broker federation is how it can be done today. Gateway federation is the alternative this POC proves out: the actor never holds anything worth copying. Both use the same issuer, OIDC provider, role, and per-actor prefixes, and both can run side by side on the same gateway.
 
+New to IAM federation? [docs/aws-concepts.md](docs/aws-concepts.md) explains the AWS pieces this POC uses, such as OIDC providers, `AssumeRoleWithWebIdentity`, SigV4, and CloudTrail, with real values from the walkthrough.
+
 `./walkthrough.sh` sets the POC up and walks through it one command at a time (see "Run it"). [docs/walkthrough.md](docs/walkthrough.md) has every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation.
 
 ## Broker federation
@@ -192,7 +194,7 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | Path | What |
 |---|---|
 | `walkthrough.sh` | status, setup, reset, teardown, and the walkthrough |
-| `docs/` | the walkthrough, gateway federation and its plan, the overall plan, and the diagrams (`docs/diagrams/`) |
+| `docs/` | the walkthrough, AWS concepts, gateway federation and its plan, the overall plan, and the diagrams (`docs/diagrams/`) |
 | `scripts/` | setup and teardown, called by `walkthrough.sh` |
 | `aws/` | CloudFormation templates |
 | `broker/` | credentials broker for broker federation (Lambda) |
