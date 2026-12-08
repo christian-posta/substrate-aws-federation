@@ -4,6 +4,33 @@ Today the actor's SDK gets AWS credentials from the broker and signs its own req
 
 This plan proves out the alternative. The egress gateway (AgentGateway, inside `atenet-egress`) signs each AWS request for the actor, so the actor holds only placeholders. Everything goes through the egress gateway; no separate proxy. Where that needs a change to Substrate or AgentGateway, the plan says so.
 
+## Status
+
+| Phase | State | Run it |
+|---|---|---|
+| 0: keep the broker as "today" | done | walkthrough steps 1 to 8 |
+| 1: stock AgentGateway signs | built; the run is pending (it needs an AWS session for the test role) | walkthrough step 9 |
+| 2: per-actor web identity in AgentGateway | done, verified 2026-12-07 | walkthrough step 10 |
+| 3: the configuration surface | not started; follows enterprise-kagent#974 | |
+| 4: hardening and write-up | not started | |
+
+**Phase 2 results** (walkthrough step 10, AgentGateway `main` at `722c4f1bca` with `patches/`, on Substrate v1.0.1):
+
+- An actor with only placeholder keys reads, writes, and lists its own prefix through the egress gateway. The gateway mints the actor's JWT, exchanges it at `AssumeRoleWithWebIdentity` on the step 1 actor role, and signs.
+- Each actor gets its own session: the denial when `s3-signed-2` reaches for `s3-signed-1`'s prefix names `…/ActorRole…/aws-fed.s3-signed-2`. Same trust and `${sub}` prefixes as the broker.
+- With the patch's payload handling, the SDK's defaults (`UNSIGNED-PAYLOAD` over HTTPS), payload signing, `when_required` checksums, a 5 MiB put, and a 2 × 5 MiB multipart upload all work.
+- An actor with no egress rule for S3 is refused at DNS; no signed actor can reach STS.
+- Suspend and resume need nothing: the snapshot holds no AWS credentials, and the gateway's cache has them per actor.
+- A broker actor (S3 on `tlsPassthrough`) keeps working on the same gateway, so both approaches run side by side.
+- Presigned URLs don't work (S3: `Only one auth mechanism allowed`). That's inherent to signing outside the client.
+
+**Notes from phase 2:**
+
+- STS sees the gateway's exchanges from the cluster's egress address (the laptop's public address on kind), where it saw the broker's from the Lambda.
+- The AWS SDK in the gateway probes IMDS for a region the first time it loads its configuration (warnings in the gateway's log). The region is always set, so it's harmless; an upstream version should build the STS client without the default provider chain.
+- `substrateEgress` clones its ate-api-server target and JWT cache handle into every request, so the signer can mint later. Fine for a POC; upstream would want something lighter, or the AWS signing as a `substrateEgress` effect (phase 3).
+- Untested: an actor outside the trust policy (as in step 5.4). The patch returns a failed exchange as a backend auth error, so the actor probably sees a gateway error rather than STS's `AccessDenied`. Phase 4 should try it and map the error.
+
 ## Target design
 
 1. The actor's environment holds placeholder `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`. The SDK signs with them; the signature is worthless.
@@ -39,7 +66,9 @@ Step 4 also means **one role can serve every actor**. Per-actor scoping comes fr
 - **Policies per actor as a protobuf `Any` in the actor's EgressPolicy.** Substrate carries an AgentGateway policy without interpreting it. AWS signing could be one, instead of a new AWS field in Substrate's API. The trade-offs: Substrate can't validate the contents, and it works only on the AgentGateway dataplane.
 - **"Consumers"** (in progress in AgentGateway) attaches policies to an identity and merges them with the general ones.
 
-**RFC 8693 token exchange in Substrate.** Substrate main adds a `tokenExchange` source for `replaceHeaders` ([agent-substrate/substrate#3334](https://github.com/agent-substrate/substrate/pull/3334), merged 2026-12-02, after v1.0.1). The gateway mints an actor JWT for an external STS, exchanges it, caches the result per actor, and injects the access token. Native exchange in the gateway is the next step; a plugin (`credprovider-token-exchange`) already does it for GCP, verified on GKE. AWS STS isn't an RFC 8693 endpoint, and AWS needs signing, not a bearer token, so `tokenExchange` can't do AWS as it stands. It is the closest model for step 4: the same minting and per-actor caching, plus a signing step. It also shows the design maintainers accepted: the endpoint named in the policy, the exchange done in the gateway.
+**[agentgateway#4390](https://github.com/agentgateway/agentgateway/pull/4390)** (open) lets `backendAuth.aws` take its credentials from CEL expressions, for example from an ext_authz response. With it, an external service could do the per-actor exchange and hand AgentGateway the credentials for each request. That needs a service in the path; phase 2 does the exchange in the gateway.
+
+**RFC 8693 token exchange in Substrate.** Substrate main adds a `tokenExchange` source for `replaceHeaders` ([agent-substrate/substrate#3334](https://github.com/agent-substrate/substrate/pull/3334), merged 2026-12-02, after v1.0.1). The gateway mints an actor JWT for an external STS, exchanges it, caches the result per actor, and injects the access token. AgentGateway implemented it natively on 2026-12-07 ([agentgateway#4676](https://github.com/agentgateway/agentgateway/pull/4676)); a plugin (`credprovider-token-exchange`) also does it for GCP, verified on GKE. AWS STS isn't an RFC 8693 endpoint, and AWS needs signing, not a bearer token, so `tokenExchange` can't do AWS as it stands. It is the closest model for step 4: the same minting and per-actor caching, plus a signing step. It also shows the design maintainers accepted: the endpoint named in the policy, the exchange done in the gateway.
 
 **What this changes.** The configuration surface should follow #974 rather than a new AWS-specific Substrate field, so this plan doesn't propose one up front. Two AgentGateway changes are needed whichever way the configuration arrives: web identity with the actor's JWT, and S3 body handling. Those are where the work starts.
 
@@ -71,7 +100,7 @@ Prove that the egress gateway can sign S3 requests from an actor that holds only
   7. An actor whose S3 rule is `tlsPassthrough` (today's broker actor). Expected: not signed by the gateway; it keeps working with its own credentials. That shows the egress policy turns gateway signing on or off per actor.
 - **Exit:** we know whether signing in the egress gateway works with boto3 and S3, and which SDK settings that needed. If it works only with special settings, that's AgentGateway change 1.
 
-### Phase 2: per-actor web identity in AgentGateway (the core change)
+### Phase 2: per-actor web identity in AgentGateway (the core change, done)
 
 Patch AgentGateway so the S3 route gets each actor's own credentials, with today's trust model. Configuration is still the phase 1 route, but it now holds no credentials, only the role ARN.
 
@@ -83,7 +112,7 @@ Patch AgentGateway so the S3 route gets each actor's own credentials, with today
 
   Model it on Substrate's `tokenExchange` (mint, exchange, cache), so the two read the same. `AssumeRoleWithWebIdentity` is unsigned, so **the gateway needs no AWS identity at all**.
 - **AgentGateway change 1 (S3 body handling),** if phase 1 shows it's needed. Honor the client's `x-amz-content-sha256` (hex hash, `UNSIGNED-PAYLOAD`, or streaming trailer) instead of buffering and signing the body, as OpenShell does, and remove the client's signature headers before signing.
-- **Build:** from `~/rust/agentgateway`, loaded into kind as the `atenet-egress` image.
+- **Build:** `scripts/73-build-agentgateway.sh` builds from an AgentGateway checkout with `patches/` applied on `AGW_BASE` (upstream `main` at `722c4f1bca`, which includes Substrate's native token exchange, #4676), and `scripts/70-agentgateway.sh` runs it in the egress gateway and the router.
 - **AWS:** today's OIDC provider and actor role, unchanged. The broker isn't used by these actors.
 - **Tests:** walkthrough steps 3.1 to 3.3 (own prefix allowed, another actor's prefix denied); 5.4 (an actor in `aws-fed-other` is refused by the trust policy); 8.2 (CloudTrail shows each actor's `sub`). Also, no AWS credentials anywhere in the actor: its environment holds placeholders, and there's no endpoint to fetch credentials from.
 - **Exit:** per-actor federation through the egress gateway, matching today's results, with no broker and no AWS key in the actor.
@@ -114,8 +143,8 @@ Replace the hand-edited route with something supported, following #974. This dep
 | # | Change | Where | Kind | Needed by |
 |---|---|---|---|---|
 | A | S3 route with `backendAuth: aws` and header removal in `atenet-egress-agentgateway-config` | Substrate install | configuration; temporary, replaced by phase 3 | phases 1 and 2 |
-| 1 | S3 body handling in AWS signing: honor the client's `x-amz-content-sha256` instead of buffering and signing the body, and remove the client's signature headers | AgentGateway | code, if phase 1 shows the mismatch | phase 2 |
-| 2 | `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT, cached per actor | AgentGateway | code; model on Substrate's `tokenExchange` | phase 2 |
+| 1 | S3 body handling in AWS signing: sign the client's declared `x-amz-content-sha256` instead of buffering and signing the body; refuse chunk-signed uploads | AgentGateway | code: `patches/` (the route removes the client's signature headers with `requestHeaderModifier`) | phase 2, done |
+| 2 | `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT, cached per actor | AgentGateway | code: `patches/` (`backendAuth.aws.substrateWebIdentity`) | phase 2, done |
 | 3 | Egress gateway takes routes and policies from xDS, matched by hostname | AgentGateway and Substrate install | code and configuration, proposed in #974 | phase 3 |
 | 4 | Per-actor AgentGateway policy as `Any` in EgressPolicy, or a first-class AWS effect | Substrate API | code and API, proposed in #974 | phase 3, only for per-actor roles |
 

@@ -1,0 +1,775 @@
+From 0a785c00566d2e109b7bc74626bdc71deff28514 Mon Sep 17 00:00:00 2001
+From: Christian Posta <christian.posta@gmail.com>
+Date: Mon, 7 Dec 2026 17:13:32 -0700
+Subject: [PATCH] aws: sign with a Substrate actor's web identity; keep
+ declared S3 payload hashes
+
+backendAuth.aws gains substrateWebIdentity. The route's substrateEgress
+policy puts a minter for the request's actor on the request; the signer
+mints that actor's JWT, exchanges it at STS AssumeRoleWithWebIdentity
+(unsigned, so the gateway needs no AWS credentials), and caches the
+credentials per actor until shortly before they expire. The role session
+is named <atespace>.<actor>.
+
+When the client sends x-amz-content-sha256 with a SHA-256 digest,
+UNSIGNED-PAYLOAD, or STREAMING-UNSIGNED-PAYLOAD-TRAILER, the signer signs
+that value instead of buffering the body, so S3 uploads larger than the
+buffer limit work. Chunk-signed uploads are refused.
+
+Signed-off-by: Christian Posta <christian.posta@gmail.com>
+---
+ Cargo.lock                                    |   4 +
+ Cargo.toml                                    |   1 +
+ crates/agentgateway/Cargo.toml                |   1 +
+ crates/agentgateway/src/http/auth/aws.rs      | 299 ++++++++++++++++--
+ .../agentgateway/src/http/substrate/egress.rs | 199 +++++++-----
+ crates/agentgateway/src/http/substrate/mod.rs |   4 +-
+ 6 files changed, 415 insertions(+), 93 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b2affaca69..cc79634b58 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -269,6 +269,7 @@ dependencies = [
+  "aws-config",
+  "aws-credential-types",
+  "aws-lc-rs",
++ "aws-sdk-sts",
+  "aws-sigv4",
+  "aws-smithy-runtime-api",
+  "aws-smithy-types",
+@@ -1137,6 +1138,7 @@ dependencies = [
+  "base64-simd",
+  "bytes",
+  "bytes-utils",
++ "futures-core",
+  "http",
+  "http-body",
+  "http-body-util",
+@@ -1145,6 +1147,8 @@ dependencies = [
+  "ryu",
+  "serde",
+  "time",
++ "tokio",
++ "tokio-util",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 9c0b3ace1f..bee51489f9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -75,6 +75,7 @@ async-stream = "0.3"
+ async-trait = "0.1"
+ aws-config = { version = "1.13.2", default-features = false, features = ["default-https-client", "rt-tokio", "sso"] }
+ aws-credential-types = "1.3"
++aws-sdk-sts = { version = "1.129", default-features = false, features = ["default-https-client", "rt-tokio"] }
+ aws-sigv4 = "1.6.5"
+ aws-types = "1.7"
+ aws-smithy-eventstream = "0.61"
+diff --git a/crates/agentgateway/Cargo.toml b/crates/agentgateway/Cargo.toml
+index 5f1fb81f44..cbaa14b54f 100644
+--- a/crates/agentgateway/Cargo.toml
++++ b/crates/agentgateway/Cargo.toml
+@@ -46,6 +46,7 @@ async-trait.workspace = true
+ atomic_float.workspace = true
+ aws-config.workspace = true
+ aws-credential-types.workspace = true
++aws-sdk-sts.workspace = true
+ aws-sigv4.workspace = true
+ aws-smithy-runtime-api.workspace = true
+ aws-smithy-types = { workspace = true, features = ["http-body-1-x"] }
+diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
+index cbc939a8b7..d7b8d285d6 100644
+--- a/crates/agentgateway/src/http/auth/aws.rs
++++ b/crates/agentgateway/src/http/auth/aws.rs
+@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
+ 
+ use super::BackendAuthError;
+ use crate::http::expiring_cache::ExpiringCache;
++use crate::http::substrate::ActorJwtMinter;
+ use crate::llm::bedrock::AwsRegion;
+ use crate::util::ErrorContext;
+ use crate::*;
+@@ -44,6 +45,25 @@ pub enum AwsAuth {
+ 		#[serde(skip_serializing_if = "Option::is_none")]
+ 		service_name: Option<String>,
+ 	},
++	/// Sign with credentials for the Substrate actor that sent the request. The
++	/// route's substrateEgress policy mints the actor's JWT, and the gateway
++	/// exchanges it at STS AssumeRoleWithWebIdentity, so it needs no AWS
++	/// credentials of its own. Credentials are cached per actor until shortly
++	/// before they expire.
++	#[serde(rename_all = "camelCase")]
++	SubstrateWebIdentity {
++		substrate_web_identity: AwsSubstrateWebIdentity,
++		/// AWS SigV4 signing service name (for example, "s3").
++		#[serde(skip_serializing_if = "Option::is_none")]
++		service_name: Option<String>,
++		/// AWS SigV4 signing region, also used for STS.
++		#[serde(default, skip_serializing_if = "Option::is_none")]
++		region: Option<String>,
++		/// Cached web identity credentials, one entry per actor.
++		#[serde(skip)]
++		#[cfg_attr(feature = "schema", schemars(skip))]
++		web_identity_cache: AwsAssumeRoleCache,
++	},
+ 	/// Use implicit AWS authentication (environment variables, IAM roles, etc.)
+ 	#[serde(rename_all = "camelCase")]
+ 	Implicit {
+@@ -69,6 +89,23 @@ pub enum AwsAuth {
+ 	},
+ }
+ 
++#[apply(schema!)]
++pub struct AwsSubstrateWebIdentity {
++	/// AWS IAM role ARN to assume. Its trust policy names the IAM OIDC provider
++	/// for Substrate's actor JWT issuer.
++	pub role_arn: String,
++	/// Audiences of the actor JWT: the OIDC provider's client IDs.
++	#[serde(default = "default_web_identity_audiences")]
++	pub audiences: Vec<String>,
++}
++
++fn default_web_identity_audiences() -> Vec<String> {
++	vec!["sts.amazonaws.com".to_owned()]
++}
++
++/// Lifetime of the actor JWT the gateway exchanges at STS.
++const WEB_IDENTITY_JWT_SECONDS: i64 = 900;
++
+ #[derive(Default, Clone)]
+ pub struct AwsCredentialsCache(Arc<Mutex<Option<Credentials>>>);
+ 
+@@ -529,22 +566,22 @@ where
+ impl AwsAuth {
+ 	fn service_name(&self) -> Option<&str> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { service_name, .. } | AwsAuth::Implicit { service_name, .. } => {
+-				service_name.as_deref()
+-			},
++			AwsAuth::ExplicitConfig { service_name, .. }
++			| AwsAuth::SubstrateWebIdentity { service_name, .. }
++			| AwsAuth::Implicit { service_name, .. } => service_name.as_deref(),
+ 		}
+ 	}
+ 
+ 	fn assume_role(&self) -> Option<&AwsAssumeRole> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
+ 			AwsAuth::Implicit { assume_role, .. } => assume_role.as_ref(),
+ 		}
+ 	}
+ 
+ 	fn assume_role_cache(&self) -> Option<&AwsAssumeRoleCache> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
+ 			AwsAuth::Implicit {
+ 				assume_role_cache, ..
+ 			} => Some(assume_role_cache),
+@@ -567,7 +604,7 @@ impl AwsAuth {
+ 
+ 	fn source_credentials_cache(&self) -> Option<&AwsCredentialsCache> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
+ 			AwsAuth::Implicit {
+ 				source_credentials_cache,
+ 				..
+@@ -613,18 +650,28 @@ pub(super) async fn sign_request(
+ 		},
+ 		_ => None,
+ 	};
+-	let lim = crate::http::buffer_limit(req);
+-	let body = match req
+-		.body_mut()
+-		.inspect(lim)
+-		.await
+-		.map_err(BackendAuthError::local)?
+-	{
+-		http::BodyInspection::Complete(body) => body,
+-		http::BodyInspection::Partial(_) => {
+-			return Err(BackendAuthError::local(anyhow::anyhow!(
+-				"request body exceeds buffer limit of {lim} bytes"
+-			)));
++	let minter = req.extensions().get::<ActorJwtMinter>().cloned();
++	// A client that already declared its payload hash (S3 clients always do)
++	// keeps it: sign that value instead of buffering the body. AWS checks the
++	// hash against the body, so a wrong value only breaks the client's own request.
++	let declared_payload = declared_payload_hash(req).map_err(BackendAuthError::local)?;
++	let body = match declared_payload {
++		Some(_) => None,
++		None => {
++			let lim = crate::http::buffer_limit(req);
++			match req
++				.body_mut()
++				.inspect(lim)
++				.await
++				.map_err(BackendAuthError::local)?
++			{
++				http::BodyInspection::Complete(body) => Some(body),
++				http::BodyInspection::Partial(_) => {
++					return Err(BackendAuthError::local(anyhow::anyhow!(
++						"request body exceeds buffer limit of {lim} bytes"
++					)));
++				},
++			}
+ 		},
+ 	};
+ 	// Get the region based on auth mode
+@@ -633,11 +680,17 @@ pub(super) async fn sign_request(
+ 			region: Some(region),
+ 			..
+ 		}
++		| AwsAuth::SubstrateWebIdentity {
++			region: Some(region),
++			..
++		}
+ 		| AwsAuth::Implicit {
+ 			region: Some(region),
+ 			..
+ 		} => region.as_str(),
+-		AwsAuth::ExplicitConfig { region: None, .. } | AwsAuth::Implicit { region: None, .. } => {
++		AwsAuth::ExplicitConfig { region: None, .. }
++		| AwsAuth::SubstrateWebIdentity { region: None, .. }
++		| AwsAuth::Implicit { region: None, .. } => {
+ 			// Try to get region from request extensions first, then fall back to AWS config
+ 			if let Some(aws_region) = req.extensions().get::<AwsRegion>() {
+ 				aws_region.region.as_str()
+@@ -662,6 +715,7 @@ pub(super) async fn sign_request(
+ 			region,
+ 			resolved_tags,
+ 			resolved_session_name,
++			minter,
+ 		)),
+ 	)
+ 	.await
+@@ -696,8 +750,11 @@ pub(super) async fn sign_request(
+ 					.map(|v_str| (k.as_str(), v_str))
+ 			})
+ 			.filter(|(k, _)| should_sign_header(k)),
+-		// SignableBody::UnsignedPayload,
+-		SignableBody::Bytes(body.as_ref()),
++		match (&declared_payload, &body) {
++			(Some(hash), _) => SignableBody::Precomputed(hash.clone()),
++			(None, Some(body)) => SignableBody::Bytes(body.as_ref()),
++			(None, None) => unreachable!("the body is buffered when no payload hash is declared"),
++		},
+ 	)
+ 	.map_err(BackendAuthError::local)?;
+ 
+@@ -754,7 +811,26 @@ async fn load_credentials(
+ 	signing_region: &str,
+ 	resolved_tags: Option<Arc<[(String, String)]>>,
+ 	resolved_session_name: Option<String>,
++	minter: Option<ActorJwtMinter>,
+ ) -> anyhow::Result<Credentials> {
++	if let AwsAuth::SubstrateWebIdentity {
++		substrate_web_identity,
++		web_identity_cache,
++		..
++	} = aws_auth
++	{
++		let minter = minter.ok_or(anyhow::anyhow!(
++			"substrateWebIdentity needs the substrateEgress policy on the route"
++		))?;
++		return load_web_identity_credentials(
++			client,
++			substrate_web_identity,
++			web_identity_cache,
++			signing_region,
++			&minter,
++		)
++		.await;
++	}
+ 	if let (Some(assume_role), Some(cache)) = (aws_auth.assume_role(), aws_auth.assume_role_cache()) {
+ 		load_assumed_credentials(
+ 			client,
+@@ -794,6 +870,9 @@ async fn load_source_credentials(
+ 
+ 			Ok(builder.build())
+ 		},
++		AwsAuth::SubstrateWebIdentity { .. } => Err(anyhow::anyhow!(
++			"substrateWebIdentity has no source credentials"
++		)),
+ 		AwsAuth::Implicit { .. } => {
+ 			let cache = aws_auth
+ 				.source_credentials_cache()
+@@ -831,6 +910,8 @@ struct AssumeRoleCacheKey {
+ 	resolved_sts_region: String,
+ 	session_name: Option<String>,
+ 	external_id: Option<String>,
++	/// For web identity: the actor whose JWT was exchanged, with its UID.
++	web_identity_subject: Option<String>,
+ 	/// Sorted (key, value) pairs so the cache key is stable regardless of tag order.
+ 	tags: Arc<[(String, String)]>,
+ }
+@@ -870,6 +951,7 @@ async fn load_assumed_credentials(
+ 		resolved_sts_region: sts_region.clone(),
+ 		session_name,
+ 		external_id: assume_role.external_id.clone(),
++		web_identity_subject: None,
+ 		tags,
+ 	};
+ 
+@@ -903,6 +985,109 @@ async fn load_assumed_credentials(
+ 		.await
+ }
+ 
++/// Exchanges the actor's JWT for credentials with STS AssumeRoleWithWebIdentity.
++/// The call is unsigned; STS verifies the JWT against the role's OIDC provider.
++async fn load_web_identity_credentials(
++	client: &client::Client,
++	web_identity: &AwsSubstrateWebIdentity,
++	cache: &AwsAssumeRoleCache,
++	region: &str,
++	minter: &ActorJwtMinter,
++) -> anyhow::Result<Credentials> {
++	let identity = minter.identity();
++	let session_name = web_identity_session_name(&identity.atespace, &identity.actor_name);
++	let key = AssumeRoleCacheKey {
++		role_arn: web_identity.role_arn.clone(),
++		resolved_sts_region: region.to_owned(),
++		session_name: Some(session_name.clone()),
++		external_id: None,
++		web_identity_subject: Some(format!(
++			"actor/{}/{}#{}",
++			identity.atespace,
++			identity.actor_name,
++			identity.actor_uid.as_deref().unwrap_or_default()
++		)),
++		tags: Arc::from([]),
++	};
++	cache
++		.get_or_fetch(key, || async move {
++			let jwt = minter
++				.mint(web_identity.audiences.clone(), WEB_IDENTITY_JWT_SECONDS)
++				.await
++				.map_err(|e| anyhow::anyhow!("minting the actor JWT: {e}"))?;
++			let config = Box::pin(sdk_config(client)).await;
++			let sts = aws_sdk_sts::Client::from_conf(
++				aws_sdk_sts::config::Builder::from(config)
++					.region(Region::new(region.to_owned()))
++					.build(),
++			);
++			let output = sts
++				.assume_role_with_web_identity()
++				.role_arn(&web_identity.role_arn)
++				.role_session_name(&session_name)
++				.web_identity_token(jwt)
++				.send()
++				.await
++				.map_err(|e| {
++					anyhow::anyhow!(
++						"AssumeRoleWithWebIdentity: {}",
++						aws_sdk_sts::error::DisplayErrorContext(&e)
++					)
++				})?;
++			let creds = output.credentials().ok_or(anyhow::anyhow!(
++				"AssumeRoleWithWebIdentity returned no credentials"
++			))?;
++			Ok(Credentials::new(
++				creds.access_key_id(),
++				creds.secret_access_key(),
++				Some(creds.session_token().to_owned()),
++				SystemTime::try_from(*creds.expiration()).ok(),
++				"SubstrateWebIdentity",
++			))
++		})
++		.await
++}
++
++/// The role session name for an actor, `<atespace>.<name>`, as AWS allows it:
++/// at most 64 characters from `[\w+=,.@-]`.
++fn web_identity_session_name(atespace: &str, actor_name: &str) -> String {
++	format!("{atespace}.{actor_name}")
++		.chars()
++		.map(|c| {
++			if c.is_ascii_alphanumeric() || "_+=,.@-".contains(c) {
++				c
++			} else {
++				'.'
++			}
++		})
++		.take(64)
++		.collect()
++}
++
++/// The payload hash the client declared in `x-amz-content-sha256`, if it is one
++/// the gateway can sign as is: a SHA-256 hex digest, `UNSIGNED-PAYLOAD`, or
++/// `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. Chunk-signed uploads (other
++/// `STREAMING-*` values) chain a signature per chunk from the client's key, which
++/// the gateway cannot reproduce, so they are refused.
++fn declared_payload_hash(req: &http::Request) -> anyhow::Result<Option<String>> {
++	let Some(value) = req.headers().get("x-amz-content-sha256") else {
++		return Ok(None);
++	};
++	let value = value
++		.to_str()
++		.map_err(|_| anyhow::anyhow!("x-amz-content-sha256 is not ASCII"))?;
++	if value == "UNSIGNED-PAYLOAD" || value == "STREAMING-UNSIGNED-PAYLOAD-TRAILER" {
++		return Ok(Some(value.to_owned()));
++	}
++	if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
++		return Ok(Some(value.to_ascii_lowercase()));
++	}
++	if value.starts_with("STREAMING-") {
++		anyhow::bail!("chunk-signed uploads ({value}) cannot be signed by the gateway");
++	}
++	Ok(None)
++}
++
+ async fn resolve_sts_region(
+ 	client: &client::Client,
+ 	_assume_role: &AwsAssumeRole,
+@@ -929,6 +1114,74 @@ fn credentials_valid(creds: &Credentials) -> bool {
+ 	}
+ }
+ 
++#[cfg(test)]
++mod web_identity_tests {
++	use super::*;
++
++	fn request(content_sha256: Option<&str>) -> http::Request {
++		let mut builder =
++			::http::Request::builder().uri("https://bucket.s3.us-west-2.amazonaws.com/key");
++		if let Some(value) = content_sha256 {
++			builder = builder.header("x-amz-content-sha256", value);
++		}
++		builder.body(http::Body::empty()).unwrap()
++	}
++
++	#[test]
++	fn declared_payload_hash_keeps_signable_values() {
++		let hex = "44f8a2b3763876bb4264ef28aef70cb078bde0164d786cd68a728ae5723300f9";
++		for (header, want) in [
++			(None, None),
++			(Some(hex), Some(hex)),
++			(Some("UNSIGNED-PAYLOAD"), Some("UNSIGNED-PAYLOAD")),
++			(
++				Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
++				Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
++			),
++			(Some("not-a-hash"), None),
++		] {
++			assert_eq!(
++				declared_payload_hash(&request(header)).unwrap().as_deref(),
++				want,
++				"{header:?}"
++			);
++		}
++	}
++
++	#[test]
++	fn declared_payload_hash_refuses_chunk_signed_uploads() {
++		assert!(declared_payload_hash(&request(Some("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"))).is_err());
++	}
++
++	#[test]
++	fn web_identity_session_name_follows_aws_rules() {
++		assert_eq!(
++			web_identity_session_name("aws-fed", "s3-agent-1"),
++			"aws-fed.s3-agent-1"
++		);
++		let long = web_identity_session_name(&"a".repeat(40), &"b".repeat(40));
++		assert_eq!(long.len(), 64);
++	}
++
++	#[test]
++	fn substrate_web_identity_config_parses() {
++		let auth: AwsAuth = serde_json::from_value(serde_json::json!({
++			"region": "us-west-2",
++			"serviceName": "s3",
++			"substrateWebIdentity": {"roleArn": "arn:aws:iam::123456789012:role/actor"},
++		}))
++		.unwrap();
++		let AwsAuth::SubstrateWebIdentity {
++			substrate_web_identity,
++			..
++		} = auth
++		else {
++			panic!("parsed as another variant: {auth:?}");
++		};
++		assert_eq!(substrate_web_identity.audiences, vec!["sts.amazonaws.com"]);
++	}
++}
++
+ #[cfg(test)]
+ mod credential_error_tests {
+ 	use super::*;
+@@ -977,6 +1230,7 @@ mod cache_key_tests {
+ 				.as_ref()
+ 				.and_then(|name| name.static_name().map(String::from)),
+ 			external_id: assume_role.external_id.clone(),
++			web_identity_subject: None,
+ 			tags: assume_role.tags.static_tags(),
+ 		}
+ 	}
+@@ -1050,6 +1304,7 @@ mod cache_key_tests {
+ 			resolved_sts_region: "us-east-1".to_string(),
+ 			session_name: Some("team-a-invoicer".to_string()),
+ 			external_id: None,
++			web_identity_subject: None,
+ 			tags: tags(&[]).static_tags(),
+ 		};
+ 		let resolved_key = AssumeRoleCacheKey {
+@@ -1084,6 +1339,7 @@ mod cache_key_tests {
+ 			resolved_sts_region: "us-east-1".to_string(),
+ 			session_name: None,
+ 			external_id: None,
++			web_identity_subject: None,
+ 			tags: tags(&[("Team", "acme")]).static_tags(),
+ 		};
+ 		let resolved_key = AssumeRoleCacheKey {
+@@ -1436,6 +1692,7 @@ mod assume_role_cache_tests {
+ 			resolved_sts_region: "us-east-1".to_string(),
+ 			session_name: None,
+ 			external_id: None,
++			web_identity_subject: None,
+ 			tags: tags
+ 				.iter()
+ 				.map(|(k, v)| (k.to_string(), v.to_string()))
+diff --git a/crates/agentgateway/src/http/substrate/egress.rs b/crates/agentgateway/src/http/substrate/egress.rs
+index ae8d6cecbd..28b18c9be2 100644
+--- a/crates/agentgateway/src/http/substrate/egress.rs
++++ b/crates/agentgateway/src/http/substrate/egress.rs
+@@ -196,6 +196,12 @@ impl RequestPolicyTrait for SubstrateEgress {
+ 			.unwrap_or(hostname);
+ 		let target = Target::from((hostname, destination.port));
+ 		req.extensions_mut().insert(DynamicBackendOverride(target));
++		req.extensions_mut().insert(ActorJwtMinter {
++			target: self.target.clone(),
++			cache: self.header_credential_cache.clone(),
++			client: client.clone(),
++			identity: identity.clone(),
++		});
+ 		let binding = if let Some(source) = source {
+ 			let certificate = self.client_certificate(client, &identity, source).await?;
+ 			let thumbprint = certificate.leaf_sha256();
+@@ -297,77 +303,15 @@ impl SubstrateEgress {
+ 		source: &protos::ateapi::ActorJwtSource,
+ 		binding: Option<[u8; 32]>,
+ 	) -> Result<Vec<u8>, ProxyError> {
+-		let key = if identity.actor_uid.is_some() {
+-			let mut audiences = source.audiences.clone();
+-			audiences.sort_unstable();
+-			let thumbprint = binding
+-				.map(|sha256| URL_SAFE_NO_PAD.encode(sha256))
+-				.unwrap_or_default();
+-			Some(CredentialCacheKey {
+-				actor_identity: actor_spiffe_uri(&identity.atespace, &identity.actor_name),
+-				actor_uid: identity.actor_uid.clone(),
+-				uri: format!(
+-					"actor-jwt:{}:{thumbprint}:{audiences:?}",
+-					source.expiration_seconds
+-				),
+-			})
+-		} else {
+-			None
+-		};
+-		let ttl = Duration::from_secs(
+-			u64::try_from(source.expiration_seconds)
+-				.unwrap_or_default()
+-				.saturating_mul(2)
+-				/ 3,
+-		);
+-		if let Some(jwt) = key
+-			.as_ref()
+-			.and_then(|key| self.header_credential_cache.get(key, Instant::now()))
+-		{
+-			return Ok(jwt);
+-		}
+-
+-		let policy_client =
+-			client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Substrate);
+-		let channel = self.target.grpc_channel(policy_client.clone());
+-		let mut request = tonic::Request::new(protos::ateapi::MintActorJwtRequest {
+-			actor: Some(protos::ateapi::ObjectRef {
+-				atespace: identity.atespace.clone(),
+-				name: identity.actor_name.clone(),
+-			}),
+-			audiences: source.audiences.clone(),
+-			expiration_seconds: source.expiration_seconds,
+-			client_certificate_sha256: binding.map_or_else(Vec::new, |sha256| sha256.to_vec()),
+-		});
+-		// TODO: Remove the opt-in when Substrate graduates EgressClientCertificates.
+-		if binding.is_some() {
+-			request.metadata_mut().insert(
+-				PREVIEW_HEADER,
+-				tonic::metadata::MetadataValue::from_static("true"),
+-			);
+-		}
+-		let mut span = policy_client.start_grpc_span(
+-			&mut request,
+-			self.target.target.as_ref(),
+-			MINT_ACTOR_JWT_RPC,
+-		);
+-		let mut control = protos::ateapi::control_client::ControlClient::new(channel);
+-		let requested_at = Instant::now();
+-		let response = tokio::time::timeout(CREDENTIAL_FETCH_TIMEOUT, control.mint_actor_jwt(request))
+-			.await
+-			.unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("MintActorJwt timed out")));
+-		if let Some(span) = span.as_deref_mut() {
+-			span.record_grpc_result(&response);
+-		}
+-		drop(span);
+-		let response = response.map_err(actor_jwt_error)?.into_inner();
+-		let jwt = credential_secret(response.actor_jwt.into_bytes())?;
+-		if let Some(key) = key {
+-			self
+-				.header_credential_cache
+-				.insert(key, jwt.clone(), requested_at, ttl);
+-		}
+-		Ok(jwt)
++		mint_actor_jwt(
++			&self.target,
++			&self.header_credential_cache,
++			client,
++			identity,
++			source,
++			binding,
++		)
++		.await
+ 	}
+ 
+ 	async fn token_exchange(
+@@ -664,6 +608,119 @@ impl SubstrateEgress {
+ 	}
+ }
+ 
++/// Mints an actor JWT through ate-api-server, caching it per actor, audience set,
++/// lifetime, and certificate binding for two thirds of its lifetime.
++async fn mint_actor_jwt(
++	target: &SimpleBackendReferenceWithPolicies,
++	cache: &CredentialCache,
++	client: &PolicyClient,
++	identity: &ActorIdentity,
++	source: &protos::ateapi::ActorJwtSource,
++	binding: Option<[u8; 32]>,
++) -> Result<Vec<u8>, ProxyError> {
++	let key = if identity.actor_uid.is_some() {
++		let mut audiences = source.audiences.clone();
++		audiences.sort_unstable();
++		let thumbprint = binding
++			.map(|sha256| URL_SAFE_NO_PAD.encode(sha256))
++			.unwrap_or_default();
++		Some(CredentialCacheKey {
++			actor_identity: actor_spiffe_uri(&identity.atespace, &identity.actor_name),
++			actor_uid: identity.actor_uid.clone(),
++			uri: format!(
++				"actor-jwt:{}:{thumbprint}:{audiences:?}",
++				source.expiration_seconds
++			),
++		})
++	} else {
++		None
++	};
++	let ttl = Duration::from_secs(
++		u64::try_from(source.expiration_seconds)
++			.unwrap_or_default()
++			.saturating_mul(2)
++			/ 3,
++	);
++	if let Some(jwt) = key.as_ref().and_then(|key| cache.get(key, Instant::now())) {
++		return Ok(jwt);
++	}
++
++	let policy_client =
++		client.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Substrate);
++	let channel = target.grpc_channel(policy_client.clone());
++	let mut request = tonic::Request::new(protos::ateapi::MintActorJwtRequest {
++		actor: Some(protos::ateapi::ObjectRef {
++			atespace: identity.atespace.clone(),
++			name: identity.actor_name.clone(),
++		}),
++		audiences: source.audiences.clone(),
++		expiration_seconds: source.expiration_seconds,
++		client_certificate_sha256: binding.map_or_else(Vec::new, |sha256| sha256.to_vec()),
++	});
++	// TODO: Remove the opt-in when Substrate graduates EgressClientCertificates.
++	if binding.is_some() {
++		request.metadata_mut().insert(
++			PREVIEW_HEADER,
++			tonic::metadata::MetadataValue::from_static("true"),
++		);
++	}
++	let mut span =
++		policy_client.start_grpc_span(&mut request, target.target.as_ref(), MINT_ACTOR_JWT_RPC);
++	let mut control = protos::ateapi::control_client::ControlClient::new(channel);
++	let requested_at = Instant::now();
++	let response = tokio::time::timeout(CREDENTIAL_FETCH_TIMEOUT, control.mint_actor_jwt(request))
++		.await
++		.unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("MintActorJwt timed out")));
++	if let Some(span) = span.as_deref_mut() {
++		span.record_grpc_result(&response);
++	}
++	drop(span);
++	let response = response.map_err(actor_jwt_error)?.into_inner();
++	let jwt = credential_secret(response.actor_jwt.into_bytes())?;
++	if let Some(key) = key {
++		cache.insert(key, jwt.clone(), requested_at, ttl);
++	}
++	Ok(jwt)
++}
++
++/// Mints JWTs for the request's actor, for policies that run after
++/// substrateEgress, such as AWS signing with the actor's web identity.
++#[derive(Clone)]
++pub(crate) struct ActorJwtMinter {
++	target: SimpleBackendReferenceWithPolicies,
++	cache: CredentialCache,
++	client: PolicyClient,
++	identity: ActorIdentity,
++}
++
++impl ActorJwtMinter {
++	pub(crate) fn identity(&self) -> &ActorIdentity {
++		&self.identity
++	}
++
++	pub(crate) async fn mint(
++		&self,
++		audiences: Vec<String>,
++		expiration_seconds: i64,
++	) -> Result<String, ProxyError> {
++		let source = protos::ateapi::ActorJwtSource {
++			audiences,
++			expiration_seconds,
++		};
++		let jwt = mint_actor_jwt(
++			&self.target,
++			&self.cache,
++			&self.client,
++			&self.identity,
++			&source,
++			None,
++		)
++		.await?;
++		String::from_utf8(jwt)
++			.map_err(|_| ProxyError::SubstrateEgressDenied("actor JWT is not UTF-8".to_owned()))
++	}
++}
++
+ fn provider_name(uri: &str) -> Option<&str> {
+ 	let authority = uri.strip_prefix("ate-secret://")?.split('/').next()?;
+ 	(!authority.is_empty() && !authority.contains(['?', '#', '@', ':'])).then_some(authority)
+diff --git a/crates/agentgateway/src/http/substrate/mod.rs b/crates/agentgateway/src/http/substrate/mod.rs
+index 8c15425cd7..1257325bc5 100644
+--- a/crates/agentgateway/src/http/substrate/mod.rs
++++ b/crates/agentgateway/src/http/substrate/mod.rs
+@@ -4,7 +4,9 @@ mod egress_actor_resolution;
+ mod ingress;
+ 
+ pub use egress::SubstrateEgress;
+-pub(crate) use egress::{EgressRequestProtocol, EgressTlsMode, authorize_tls, reject_upgrade};
++pub(crate) use egress::{
++	ActorJwtMinter, EgressRequestProtocol, EgressTlsMode, authorize_tls, reject_upgrade,
++};
+ pub(crate) use egress_actor_resolution::ActorIdentity;
+ pub use egress_actor_resolution::EgressActorResolution;
+ pub use ingress::SubstrateIngress;
+-- 
+2.52.0
+

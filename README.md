@@ -137,13 +137,13 @@ One script manages the POC and walks through it:
 |---|---|
 | `./walkthrough.sh status` | what is deployed and running, and what is missing |
 | `./walkthrough.sh up` | create whatever is missing, then status (about 20 minutes from nothing, most of it CloudFront) |
-| `./walkthrough.sh` | the walkthrough: steps 1 to 8, one command at a time (`--list`, `--help`) |
+| `./walkthrough.sh` | the walkthrough, one command at a time (`--list`, `--help`): steps 1 to 8 are the broker approach, steps 9 and 10 gateway signing |
 | `./walkthrough.sh 5-` | start at step 5 |
 | `./walkthrough.sh --yes` | run it unattended, skipping the long steps and the CloudShell ones (`--yes --all` runs the long ones too) |
 | `./walkthrough.sh reset` | back to the starting point: stop the proxies, delete the actors, remove the source IP lock |
 | `./walkthrough.sh down` | delete the kind cluster and both AWS stacks (`down kind`, `down aws`: one side; asks first) |
 | `./walkthrough.sh proxy ACTOR...` | a local port to each actor, in the background |
-| `./walkthrough.sh logs gateway\|broker` | broker calls in the egress gateway's log, or the broker's own log |
+| `./walkthrough.sh logs gateway\|broker\|signing` | broker calls in the egress gateway's log, the broker's own log, or the S3 requests the gateway signed |
 | `./walkthrough.sh trail` | `AssumeRoleWithWebIdentity` in CloudTrail |
 
 Each walkthrough command is shown before it runs, with what to look for. You can paste any of them into bash or zsh after `eval "$(scripts/env.sh)"`. `./walkthrough.sh check-doc` checks that `docs/walkthrough.md` has every command, word for word, under the same number.
@@ -158,7 +158,11 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | `scripts/30-install-substrate.sh` | RS256 JWT pool, then `kubectl ate install` with the issuer set |
 | `scripts/40-publish-issuer.sh` | copies the discovery document and key set to the issuer bucket and checks them; rerun after a key rotation |
 | `scripts/50-aws-federation.sh` | IAM OIDC provider, actor role, data bucket, and broker Lambda (`aws/federation.yaml.tmpl`, `broker/app.py`); `ALLOWED_SOURCE_CIDR` adds the source IP lock |
-| `scripts/60-deploy-actor.sh` | builds the actor image, creates the WorkerPool, atespace, and ActorTemplate (`REPLACE=1` recreates the template) |
+| `scripts/60-deploy-actor.sh` | builds the actor image, creates the WorkerPool, atespace, and an ActorTemplate: `s3-agent` (the broker), or `s3-agent-signed` with `TEMPLATE=s3-agent-signed` (gateway signing); `REPLACE=1` recreates it |
+| `scripts/70-agentgateway.sh` | sets the egress gateway's and router's AgentGateway to `AGW_IMAGE` (v1.8.1 by default; Substrate v1.0.1 ships v1.7.0) |
+| `scripts/71-gateway-signing-aws.sh` | the phase 1 test role (`aws/gateway-signing.yaml`) |
+| `scripts/72-gateway-config.sh off\|static\|web-identity` | the egress gateway's S3 signing route: none, the test role's credentials (phase 1), or each actor's web identity (phase 2, patched AgentGateway); validates before applying |
+| `scripts/73-build-agentgateway.sh` | builds AgentGateway with `patches/` from a checkout (`AGW_SRC`) and pushes it to the kind registry |
 | `scripts/90-teardown.sh` | deletes the cluster and the stacks (`kind` or `aws` for one side); `walkthrough.sh down` calls it |
 | `scripts/env.sh` | prints the shell settings the walkthrough's commands use |
 | `scripts/lib.sh` | shared names and helpers |
@@ -174,4 +178,5 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | `broker/` | credentials broker (Lambda) |
 | `actor/` | demo actor image |
 | `manifests/` | Substrate resources for the demo |
+| `patches/` | AgentGateway patches for gateway signing (phase 2), on upstream `main` |
 | `.state/` | generated config, fetched documents, proxy logs, the `ate-client` token (git-ignored) |

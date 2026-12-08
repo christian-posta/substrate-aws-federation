@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Builds and pushes the actor image, creates the WorkerPool and atespace, and
-# creates the s3-agent ActorTemplate. Creates no actors; the walkthrough does that.
+# creates an ActorTemplate. Creates no actors; the walkthrough does that.
+#   TEMPLATE=s3-agent         the broker approach (manifests/actor-template.yaml.tmpl), the default
+#   TEMPLATE=s3-agent-signed  gateway signing (manifests/actor-template-signed.yaml.tmpl)
 source "$(dirname "$0")/lib.sh"
+
+TEMPLATE="${TEMPLATE:-s3-agent}"
+case "${TEMPLATE}" in
+  s3-agent) manifest="${ROOT}/manifests/actor-template.yaml.tmpl" ;;
+  s3-agent-signed) manifest="${ROOT}/manifests/actor-template-signed.yaml.tmpl" ;;
+  *) die "unknown TEMPLATE ${TEMPLATE}: s3-agent or s3-agent-signed" ;;
+esac
 
 broker_url="$(stack_output "${FEDERATION_STACK}" BrokerUrl)"
 data_bucket="$(stack_output "${FEDERATION_STACK}" DataBucketName)"
@@ -23,36 +32,37 @@ if ! ate get atespace "${ATESPACE}" >/dev/null 2>&1; then
   ate create atespace "${ATESPACE}"
 fi
 
-# ActorTemplates are immutable. REPLACE=1 deletes the template and every actor
-# in the atespace, then creates the template again.
-if [[ "${REPLACE:-0}" == 1 ]] && ate get actor-template s3-agent -a "${ATESPACE}" >/dev/null 2>&1; then
-  for actor in $(actor_names "${ATESPACE}"); do
+# ActorTemplates are immutable. REPLACE=1 deletes the template and the actors
+# created from it, then creates the template again.
+if [[ "${REPLACE:-0}" == 1 ]] && ate get actor-template "${TEMPLATE}" -a "${ATESPACE}" >/dev/null 2>&1; then
+  for actor in $(ate get actors -a "${ATESPACE}" -o json 2>/dev/null \
+      | jq -r --arg t "${TEMPLATE}" '.. | objects | select(has("metadata") and has("actorTemplate")) | select(.actorTemplate.name == $t) | .metadata.name' | sort -u); do
     log "Deleting actor ${actor}"
     ate delete actor "${actor}" -a "${ATESPACE}"
   done
-  log "Deleting ActorTemplate s3-agent"
-  ate delete actor-template s3-agent -a "${ATESPACE}"
+  log "Deleting ActorTemplate ${TEMPLATE}"
+  ate delete actor-template "${TEMPLATE}" -a "${ATESPACE}"
 fi
 
-if ate get actor-template s3-agent -a "${ATESPACE}" >/dev/null 2>&1; then
-  log "ActorTemplate s3-agent already exists; rerun with REPLACE=1 to recreate it"
+if ate get actor-template "${TEMPLATE}" -a "${ATESPACE}" >/dev/null 2>&1; then
+  log "ActorTemplate ${TEMPLATE} already exists; rerun with REPLACE=1 to recreate it"
 else
-  log "Creating ActorTemplate s3-agent (${image})"
+  log "Creating ActorTemplate ${TEMPLATE} (${image})"
   sed -e "s|__ATESPACE__|${ATESPACE}|" \
       -e "s|__IMAGE__|${image}|" \
       -e "s|__DATA_BUCKET__|${data_bucket}|" \
       -e "s|__AWS_REGION__|${AWS_REGION}|" \
       -e "s|__BROKER_URL__|${broker_url}|" \
-      "${ROOT}/manifests/actor-template.yaml.tmpl" > "${STATE_DIR}/actor-template.yaml"
-  ate create actor-template -f "${STATE_DIR}/actor-template.yaml"
+      "${manifest}" > "${STATE_DIR}/${TEMPLATE}.yaml"
+  ate create actor-template -f "${STATE_DIR}/${TEMPLATE}.yaml"
 fi
 
 log "Waiting for the golden snapshot"
 for _ in $(seq 1 60); do
-  tag="$(ate get actor-template s3-agent -a "${ATESPACE}" -o json 2>/dev/null \
+  tag="$(ate get actor-template "${TEMPLATE}" -a "${ATESPACE}" -o json 2>/dev/null \
     | jq -r '.status.goldenSnapshotStatus.goldenTag.name // empty')"
   [[ -n "${tag}" ]] && break
   sleep 5
 done
-[[ -n "${tag}" ]] || die "the s3-agent golden snapshot did not finish; check: kubectl ate get actor-template s3-agent -a ${ATESPACE} -o yaml"
-ate get actor-template s3-agent -a "${ATESPACE}"
+[[ -n "${tag}" ]] || die "the ${TEMPLATE} golden snapshot did not finish; check: kubectl ate get actor-template ${TEMPLATE} -a ${ATESPACE} -o yaml"
+ate get actor-template "${TEMPLATE}" -a "${ATESPACE}"

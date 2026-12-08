@@ -1,0 +1,43 @@
+# Phase 1 of docs/gateway-signing.md: a role whose temporary credentials the
+# egress gateway signs S3 requests with, configured by hand. Principals in this
+# account may assume it, if their own policy allows; its permissions cover one
+# prefix of the data bucket. Phase 2 signs with the actor role instead.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Substrate actor AWS federation POC, gateway signing test role (phase 1)
+
+Parameters:
+  DataBucketName:
+    Type: String
+
+Resources:
+  TestSigningRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: gateway-signed-prefix
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Objects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub "arn:aws:s3:::${DataBucketName}/gateway-signed/*"
+              - Sid: List
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${DataBucketName}"
+                Condition:
+                  StringLike:
+                    s3:prefix: "gateway-signed/*"
+
+Outputs:
+  TestSigningRoleArn:
+    Value: !GetAtt TestSigningRole.Arn

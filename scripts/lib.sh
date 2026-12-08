@@ -19,6 +19,12 @@ KIND="${ROOT}/bin/kind"
 REGISTRY_NAME="kind-registry"
 REGISTRY_PORT="5001"
 
+# AgentGateway for the egress gateway and the router. Substrate v1.0.1 ships
+# v1.7.0; scripts/70-agentgateway.sh sets this one instead.
+# Upstream commit the phase 2 patches (patches/*.patch) apply to.
+AGW_BASE="${AGW_BASE:-722c4f1bcab2b4d577b3f0ffd15a9b677ed063cc}"
+AGW_IMAGE="${AGW_IMAGE:-cr.agentgateway.dev/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695}"
+
 # Substrate resources for the demo
 ATESPACE="${ATESPACE:-aws-fed}"
 
@@ -28,6 +34,7 @@ export AWS_REGION
 STACK_PREFIX="${STACK_PREFIX:-substrate-aws-fed}"
 ISSUER_STACK="${STACK_PREFIX}-issuer"
 FEDERATION_STACK="${STACK_PREFIX}-federation"
+GATEWAY_SIGNING_STACK="${STACK_PREFIX}-gateway-signing"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -46,10 +53,23 @@ ate() {
   fi
 }
 
-# stack_output STACK KEY prints one CloudFormation output value.
+# stack_output STACK KEY prints one CloudFormation output value. Each value read
+# is cached in .state/outputs, and the cache answers when the AWS session has
+# expired, so read-only lookups keep working through an SSO lapse.
 stack_output() {
-  aws cloudformation describe-stacks --stack-name "$1" \
-    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+  local cache="${STATE_DIR}/outputs/$1/$2" value
+  if value="$(aws cloudformation describe-stacks --stack-name "$1" \
+      --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text 2>/dev/null)"; then
+    if [[ -n "${value}" && "${value}" != None ]]; then
+      mkdir -p "${cache%/*}" && printf '%s\n' "${value}" > "${cache}"
+    fi
+    echo "${value}"
+  elif [[ -s "${cache}" ]]; then
+    echo "note: AWS unavailable; using the cached $1 $2" >&2
+    cat "${cache}"
+  else
+    return 1
+  fi
 }
 
 # actor_names ATESPACE prints the names of the actors in an atespace.

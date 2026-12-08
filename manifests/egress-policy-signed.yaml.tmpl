@@ -1,0 +1,8 @@
+# Per-actor EgressPolicy for gateway signing (docs/gateway-signing.md).
+# The https rule makes the gateway terminate TLS for S3, so its signing route
+# sees the request. No STS rule: a signing gateway must not sign STS calls.
+rules:
+- https:
+    hostnames:
+    - "*.s3.__AWS_REGION__.amazonaws.com"
+    - "s3.__AWS_REGION__.amazonaws.com"

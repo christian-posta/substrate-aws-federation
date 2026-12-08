@@ -1,13 +1,19 @@
 """Demo actor: a small HTTP API over S3 that uses the default AWS SDK
-credential chain. It has no credential logic of its own; the ActorTemplate
-points AWS_CONTAINER_CREDENTIALS_FULL_URI at the credentials broker."""
+credential chain. It has no credential logic of its own. The s3-agent template
+points AWS_CONTAINER_CREDENTIALS_FULL_URI at the credentials broker; the
+s3-agent-signed template gives it placeholder keys, and the egress gateway
+signs its requests."""
 
 import json
 import os
+import ssl
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError, CredentialRetrievalError
 
 BUCKET = os.environ["DATA_BUCKET"]
@@ -43,23 +49,74 @@ def creds(query):
     return out
 
 
+def s3(body):
+    """An S3 client. Two optional request fields change how the SDK signs:
+    payloadSigning (true: sign the body's SHA-256 instead of UNSIGNED-PAYLOAD)
+    and checksum (when_supported, the SDK's default, or when_required)."""
+    if "payloadSigning" not in body and "checksum" not in body:
+        return session().client("s3")
+    config = Config(
+        s3={"payload_signing_enabled": bool(body.get("payloadSigning"))},
+        request_checksum_calculation=body.get("checksum", "when_supported"),
+    )
+    return session().client("s3", config=config)
+
+
 def put(body):
-    session().client("s3").put_object(Bucket=BUCKET, Key=body["key"], Body=body.get("body", "").encode())
-    return {"put": f"s3://{BUCKET}/{body['key']}"}
+    data = b"x" * int(body["size"]) if "size" in body else body.get("body", "").encode()
+    s3(body).put_object(Bucket=BUCKET, Key=body["key"], Body=data)
+    return {"put": f"s3://{BUCKET}/{body['key']}", "bytes": len(data)}
 
 
 def get(body):
-    obj = session().client("s3").get_object(Bucket=BUCKET, Key=body["key"])
+    obj = s3(body).get_object(Bucket=BUCKET, Key=body["key"])
     return {"key": body["key"], "body": obj["Body"].read().decode()}
 
 
 def list_objects(body):
-    resp = session().client("s3").list_objects_v2(Bucket=BUCKET, Prefix=body["prefix"])
+    resp = s3(body).list_objects_v2(Bucket=BUCKET, Prefix=body["prefix"])
     return {"keys": [o["Key"] for o in resp.get("Contents", [])]}
 
 
+def multipart(body):
+    """Uploads parts of partSize bytes (default 5 MiB, S3's minimum) and
+    completes the upload."""
+    client = s3(body)
+    part_size = int(body.get("partSize", 5 * 1024 * 1024))
+    upload = client.create_multipart_upload(Bucket=BUCKET, Key=body["key"])
+    try:
+        parts = []
+        for number in range(1, int(body.get("parts", 2)) + 1):
+            resp = client.upload_part(Bucket=BUCKET, Key=body["key"], UploadId=upload["UploadId"],
+                                      PartNumber=number, Body=b"x" * part_size)
+            parts.append({"PartNumber": number, "ETag": resp["ETag"]})
+        client.complete_multipart_upload(Bucket=BUCKET, Key=body["key"], UploadId=upload["UploadId"],
+                                         MultipartUpload={"Parts": parts})
+    except Exception:
+        client.abort_multipart_upload(Bucket=BUCKET, Key=body["key"], UploadId=upload["UploadId"])
+        raise
+    return {"multipart": f"s3://{BUCKET}/{body['key']}", "parts": len(parts), "partSize": part_size}
+
+
+def presign(body):
+    """Presigns a GetObject URL with the SDK's credentials, then fetches it."""
+    # The regional endpoint: boto3 otherwise presigns for the global host, which
+    # the egress policy doesn't allow.
+    region = session().region_name
+    client = session().client("s3", endpoint_url=f"https://s3.{region}.amazonaws.com",
+                              config=Config(s3={"addressing_style": "virtual"}))
+    url = client.generate_presigned_url("get_object", Params={"Bucket": BUCKET, "Key": body["key"]}, ExpiresIn=300)
+    try:
+        # Trust Substrate's projected bundle, which includes the egress gateway's CA.
+        context = ssl.create_default_context(cafile="/run/ate/egress-trust-bundle/trust-bundle.pem")
+        with urllib.request.urlopen(url, timeout=10, context=context) as resp:
+            return {"status": resp.status, "body": resp.read(200).decode(errors="replace")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "body": e.read(300).decode(errors="replace")}
+
+
 GET_ROUTES = {"/whoami": whoami, "/creds": creds}
-POST_ROUTES = {"/put": put, "/get": get, "/list": list_objects}
+POST_ROUTES = {"/put": put, "/get": get, "/list": list_objects, "/multipart": multipart, "/presign": presign}
 
 
 class Handler(BaseHTTPRequestHandler):

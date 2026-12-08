@@ -1,8 +1,8 @@
 # Walkthrough: actor → AWS federation
 
-This page goes through the POC step by step: the trust AWS has in Substrate's actor JWT issuer, two actors getting AWS credentials for their own identities, the ways that fails, what survives suspend and resume, and locking the credentials to the egress address. `./walkthrough.sh` runs the same steps, one command at a time; the step and command numbers here match what it prints. For background, read the README first.
+This page goes through the POC step by step: the trust AWS has in Substrate's actor JWT issuer, two actors getting AWS credentials for their own identities, the ways that fails, what survives suspend and resume, and locking the credentials to the egress address. Steps 1 to 8 are the broker approach, how this can be done today. Steps 9 and 10 move the signing into the egress gateway ([gateway-signing.md](gateway-signing.md)). `./walkthrough.sh` runs the same steps, one command at a time; the step and command numbers here match what it prints. For background, read the README first.
 
-The output shown was captured on 2026-12-04. Your keys, UIDs, addresses, and timestamps will differ.
+The output in steps 1 to 8 was captured on 2026-12-04, and in steps 9 and 10 on 2026-12-07. Your keys, UIDs, addresses, and timestamps will differ.
 
 ## Running it
 
@@ -12,9 +12,9 @@ The output shown was captured on 2026-12-04. Your keys, UIDs, addresses, and tim
 | `./walkthrough.sh status` | what is deployed and running, and what is missing |
 | `./walkthrough.sh up` | create whatever is missing (about 20 minutes from nothing, most of it CloudFront; seconds when all is up) |
 | `./walkthrough.sh --list` | the step numbers and titles |
-| `./walkthrough.sh` | every step, 1 to 8, after "Before you start" |
+| `./walkthrough.sh` | every step, 1 to 10, after "Before you start" |
 
-To run only some steps, give their numbers: `./walkthrough.sh 5` (just step 5), `./walkthrough.sh 6-` (step 6 to the end), `./walkthrough.sh 2-4`, or `./walkthrough.sh 1,8`. Steps 3 to 8 use the actors that step 2 creates, so start at step 2 or earlier after a reset.
+To run only some steps, give their numbers: `./walkthrough.sh 5` (just step 5), `./walkthrough.sh 6-` (step 6 to the end), `./walkthrough.sh 2-4`, or `./walkthrough.sh 1,8`. Steps 3 to 8 use the actors that step 2 creates, so start at step 2 or earlier after a reset. Step 10 uses the actor that step 9 creates; `./walkthrough.sh 9-` runs both.
 
 For each command the script prints its number and title, where it runs, the command itself, and what to look for. Then:
 
@@ -26,7 +26,7 @@ When you're done:
 
 | Command | Does |
 |---|---|
-| `./walkthrough.sh reset` | stop the proxies, delete the walkthrough's actors and the `aws-fed-other` atespace, empty the bucket's `actor/` prefix, remove the source IP lock |
+| `./walkthrough.sh reset` | stop the proxies, delete the walkthrough's actors and the `aws-fed-other` atespace, empty the bucket's `actor/` and `gateway-signed/` prefixes, remove the source IP lock, turn gateway signing off (it leaves the AgentGateway image as it is) |
 | `./walkthrough.sh down` | delete the kind cluster and both AWS stacks; `down kind` or `down aws` deletes one side (asks first) |
 
 `reset` is also the way back to a clean starting point. Step 2 creates actors with fixed names, so a second run needs a reset first; "Before you start" does one.
@@ -50,9 +50,10 @@ The helpers in `walkthrough.sh`:
 
 | Helper | Does |
 |---|---|
-| `./walkthrough.sh proxy ACTOR...` | `kubectl ate proxy actor` in the background, one local port per actor: `s3-agent-1` → 18081, `s3-agent-2` → 18082, `s3-agent-3` → 18083, `intruder-1` (atespace `aws-fed-other`) → 18084. Runs until `reset`. |
+| `./walkthrough.sh proxy ACTOR...` | `kubectl ate proxy actor` in the background, one local port per actor: `s3-agent-1` → 18081, `s3-agent-2` → 18082, `s3-agent-3` → 18083, `intruder-1` (atespace `aws-fed-other`) → 18084, `s3-signed-1` → 18085, `s3-signed-2` → 18086, `s3-signed-3` → 18087. Runs until `reset`. |
 | `./walkthrough.sh logs gateway [MIN]` | broker requests in the egress gateway's log, one line each: time, status, atespace/actor, actor UID |
 | `./walkthrough.sh logs broker [MIN]` | the broker's `issued` and `denied` events from CloudWatch Logs |
+| `./walkthrough.sh logs signing [MIN]` | S3 requests the egress gateway signed (steps 9 and 10): time, status, method, path, atespace/actor |
 | `./walkthrough.sh trail [MIN]` | `AssumeRoleWithWebIdentity` events for this issuer in CloudTrail |
 
 The actor's API, on each proxy port:
@@ -61,11 +62,15 @@ The actor's API, on each proxy port:
 |---|---|
 | `GET /whoami` | `sts:GetCallerIdentity` with the SDK's credentials |
 | `GET /creds` | the SDK's credentials: method, access key id, expiration; `?reveal=true` adds the secret and the session token |
-| `POST /put`, `/get`, `/list` | S3 `PutObject`, `GetObject`, `ListObjectsV2` in the data bucket, from a JSON body (`key`, `body`, `prefix`) |
+| `POST /put`, `/get`, `/list` | S3 `PutObject`, `GetObject`, `ListObjectsV2` in the data bucket, from a JSON body (`key`, `body`, `prefix`). `/put` also takes `size` (that many bytes) instead of `body`. |
+| `POST /multipart` | a multipart upload: `parts` parts (default 2) of `partSize` bytes (default 5 MiB) |
+| `POST /presign` | presigns a `GetObject` URL for `key` with the SDK's credentials, then fetches it |
+
+The S3 routes take two optional fields that change how the SDK signs: `payloadSigning` (`true`: sign the body's SHA-256 instead of `UNSIGNED-PAYLOAD`) and `checksum` (`when_supported`, the SDK's default, or `when_required`).
 
 ## Before you start
 
-`./walkthrough.sh up` checks every piece and runs the setup script for anything missing, in order: `scripts/00-check-prereqs.sh` (tools), `10-aws-issuer.sh` (S3 + CloudFront), `20-kind-up.sh`, `30-install-substrate.sh`, `40-publish-issuer.sh`, `50-aws-federation.sh`, `60-deploy-actor.sh`. Then `./walkthrough.sh reset` clears what an earlier run left. Look for ✓ on every line, then `Ready.`, and `actors: none`, `proxies: none`, `source IP lock: none`.
+`./walkthrough.sh up` checks every piece and runs the setup script for anything missing, in order: `scripts/00-check-prereqs.sh` (tools), `10-aws-issuer.sh` (S3 + CloudFront), `20-kind-up.sh`, `30-install-substrate.sh`, `40-publish-issuer.sh`, `50-aws-federation.sh`, `60-deploy-actor.sh`, and `70-agentgateway.sh` (AgentGateway v1.8.1 in place of the v1.7.0 Substrate ships). Then `./walkthrough.sh reset` clears what an earlier run left. Look for ✓ on every line, then `Ready.`, and `actors: none`, `proxies: none`, `source IP lock: none`.
 
 ## Step 1: The trust: AWS trusts Substrate's actor JWT issuer
 
@@ -659,3 +664,352 @@ Look for: `user` is the actor's `sub`, as AWS read it from the verified JWT. `ak
 
 In the AWS console (us-west-2):
 - **CloudTrail → Event history**: lookup attribute Event name = `AssumeRoleWithWebIdentity`. Open an event: `userIdentity.userName` is the actor's `sub`, and `responseElements` has `subjectFromWebIdentityToken`, the provider, and the audience.
+
+## Step 9: Gateway signing, phase 1: stock AgentGateway signs for every actor
+
+Everything so far is the broker approach: how this can be done today. Its cost is that the actor holds AWS credentials for up to an hour, and they work wherever they're copied (step 7). Steps 9 and 10 move the signing into the egress gateway instead ([gateway-signing.md](gateway-signing.md)). The actor gets placeholder keys, its SDK signs with them, and the gateway removes that signature and signs the request again. This step uses stock AgentGateway, and one test role's credentials for every actor, to see what AgentGateway can do as released.
+
+### 9.1 Stock AgentGateway in the egress gateway
+
+**[laptop]**
+
+```bash
+scripts/70-agentgateway.sh
+```
+
+Look for: `agentgateway:v1.8.1` on `atenet-egress` and `atenet-router`, or "already runs". Substrate v1.0.1 ships v1.7.0; running `kubectl ate install` again puts that back. The broker approach (steps 1 to 8) works the same on v1.8.1.
+
+### 9.2 A test role for the gateway
+
+**[laptop]** ⏱ about a minute
+
+```bash
+scripts/71-gateway-signing-aws.sh
+```
+
+Look for: `Successfully created/updated stack`, then the role's ARN. `aws/gateway-signing.yaml` creates a role that principals in your account may assume, with access to `gateway-signed/` in the data bucket and nothing else. Phase 2 doesn't use it.
+
+### 9.3 Give the gateway one hour of the role's credentials
+
+**[laptop]**
+
+```bash
+scripts/72-gateway-config.sh static
+```
+
+Look for: `Configuration is valid!`, then `configmap/atenet-egress-agentgateway-config configured` and the rollout. The script assumes the test role for an hour, adds a signing route to the egress gateway's configuration, validates it with the image the gateway runs, and restarts the gateway. The credentials sit in the ConfigMap until they expire; rerun the script to renew them. `kubectl ate install` would put the shipped configuration back, and `./walkthrough.sh reset` turns signing off.
+
+### 9.4 The signing route
+
+**[laptop]**
+
+```bash
+yq '.binds[0].listeners[0].routes[0] | {"name": .name, "hostnames": .hostnames, "removes": .policies.requestHeaderModifier.remove, "signsWith": (.backends[0].policies.backendAuth.aws | del(.secretAccessKey, .sessionToken))}' .state/egress-config.static.yaml
+```
+
+Look for: a route named `aws-s3-signing` for `*.s3.us-west-2.amazonaws.com` and `s3.us-west-2.amazonaws.com`, ahead of the gateway's catch-all route. It's a copy of the catch-all, so it keeps `substrateEgress`: the actor's identity is checked and its egress policy still applies. It removes the SDK's `authorization`, `x-amz-date`, and `x-amz-security-token`, and `backendAuth.aws` signs with the test role's `ASIA…` key, region `us-west-2`, service `s3`.
+
+### 9.5 A template with placeholder keys
+
+**[laptop]** ⏱ about a minute
+
+```bash
+TEMPLATE=s3-agent-signed scripts/60-deploy-actor.sh
+```
+
+Look for: `Creating ActorTemplate s3-agent-signed`, then a golden snapshot tag. Same image as `s3-agent`, different environment.
+
+### 9.6 What the actor gets: placeholder keys, and an https rule for S3
+
+**[laptop]**
+
+```bash
+ate get actor-template s3-agent-signed -a aws-fed -o json | jq -c '.. | objects | select(has("env")) | .env[] | select(.name | startswith("AWS_"))'
+sed -e "s|__AWS_REGION__|$AWS_REGION|g" manifests/egress-policy-signed.yaml.tmpl > .state/egress-policy-signed.yaml
+grep -v '^#' .state/egress-policy-signed.yaml
+```
+
+```
+{"name":"AWS_DEFAULT_REGION","value":"us-west-2"}
+{"name":"AWS_ACCESS_KEY_ID","value":"AKIAPLACEHOLDER00000"}
+{"name":"AWS_SECRET_ACCESS_KEY","value":"placeholder-secret-access-key"}
+{"name":"AWS_SESSION_TOKEN","value":"placeholder-session-token"}
+rules:
+- https:
+    hostnames:
+    - "*.s3.us-west-2.amazonaws.com"
+    - "s3.us-west-2.amazonaws.com"
+```
+
+Look for: placeholder keys, and no container credential variables, so the SDK uses the keys from its environment. The egress policy has an `https` rule for S3 with no effects: the gateway terminates TLS for S3, which is what sends the requests to its signing route. A `tlsPassthrough` rule, as in step 2, would pass them through unsigned. There is no STS rule: a signing gateway must not sign STS calls, or the actor could ask STS for credentials of its own.
+
+### 9.7 A signed actor
+
+**[laptop]**
+
+```bash
+ate create actor s3-signed-1 -a aws-fed --template s3-agent-signed
+ate create egress-policy s3-signed-1 -a aws-fed -f .state/egress-policy-signed.yaml
+./walkthrough.sh proxy s3-signed-1
+curl -s localhost:18085/creds | jq -c
+```
+
+```
+127.0.0.1:18085 → aws-fed/s3-signed-1 (log: .state/proxy-s3-signed-1.log)
+{"method":"env","accessKeyId":"AKIAPLACEHOLDER00000","expiration":null}
+```
+
+Look for: `method` `env` and the placeholder key. That's all the SDK has.
+
+### 9.8 S3, with the SDK's default settings
+
+**[laptop]**
+
+```bash
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/notes.txt","body":"signed by stock AgentGateway"}' | jq -c
+curl -s -X POST localhost:18085/list -d '{"prefix":"gateway-signed/"}' | jq -c
+```
+
+Output: pending; this run needs an AWS session for 9.2 and 9.3.
+
+Look for: whether stock AgentGateway's signature matches what S3 expects. Over HTTPS, boto3 declares `UNSIGNED-PAYLOAD` in `x-amz-content-sha256` by default. Stock AgentGateway buffers the body and signs its hash, while the request still carries the client's declared value.
+
+### 9.9 The same put, with the SDK signing the payload's hash
+
+**[laptop]**
+
+```bash
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/hashed.txt","body":"signed by stock AgentGateway","payloadSigning":true}' | jq -c
+```
+
+Output: pending.
+
+Look for: with `payloadSigning`, the SDK declares the body's SHA-256, which is the same hash AgentGateway signs.
+
+### 9.10 A 5 MiB put, over the gateway's 2 MiB buffer
+
+**[laptop]**
+
+```bash
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/big.bin","size":5242880,"payloadSigning":true}' | jq -c
+```
+
+Output: pending.
+
+Look for: stock AgentGateway buffers the whole body to sign it, up to `maxBufferSize` (2 MiB by default), so a larger body is refused.
+
+### 9.11 The requests the gateway signed
+
+**[laptop]**
+
+```bash
+./walkthrough.sh logs signing 10
+```
+
+Look for: one line per S3 request on the `aws-s3-signing` route, with its status and the actor it came from. AWS saw only the test role's session for all of them.
+
+## Step 10: Gateway signing, phase 2: each actor's own web identity, in the gateway
+
+Step 9's gateway signs every actor's requests with one role's credentials, and AWS can't tell the actors apart. This step runs AgentGateway with this POC's patch (`patches/`, on upstream `main`). On the signing route, the gateway mints the actor's JWT, as it does for the broker in step 2, exchanges it at STS `AssumeRoleWithWebIdentity`, caches the credentials per actor, and signs with them. That's the trust of step 1 and the per-actor prefixes of step 3, with no broker and no AWS key in the actor.
+
+### 10.1 Build AgentGateway with the patches
+
+**[laptop]** ⏱ about 5 minutes, about 25 the first time
+
+```bash
+scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
+```
+
+```
+==> Building localhost:5001/agentgateway:awsfed-0a785c0056 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-0a785c0056@sha256:1500562cc730658ee8f5ecb48335af62d889de8bdcb80bd1abd5a7a59aaf4cec
+```
+
+Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
+
+- adds `substrateWebIdentity` to `backendAuth.aws`. `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it.
+- signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
+
+### 10.2 Run it in the egress gateway and the router
+
+**[laptop]**
+
+```bash
+AGW_IMAGE="$(tail -1 .state/agw-image.txt)" scripts/70-agentgateway.sh
+```
+
+Look for: `Setting atenet-egress to localhost:5001/agentgateway:awsfed-…` and `atenet-router` the same, each `successfully rolled out`. The patched build serves the broker approach of steps 1 to 8 unchanged; a broker actor's S3 traffic is `tlsPassthrough`, so it never reaches the signing route.
+
+### 10.3 Sign with each actor's web identity
+
+**[laptop]**
+
+```bash
+scripts/72-gateway-config.sh web-identity
+```
+
+```
+==> Validating with localhost:5001/agentgateway:awsfed-0a785c0056@sha256:1500562cc730658ee8f5ecb48335af62d889de8bdcb80bd1abd5a7a59aaf4cec
+Configuration is valid!
+
+==> Applying atenet-egress-agentgateway-config (web-identity)
+configmap/atenet-egress-agentgateway-config configured
+deployment.apps/atenet-egress restarted
+deployment "atenet-egress" successfully rolled out
+```
+
+Look for: `Configuration is valid!`. Stock AgentGateway rejects this configuration: `data did not match any variant of untagged enum BackendAuthCompat`.
+
+### 10.4 The route holds no credentials now
+
+**[laptop]**
+
+```bash
+yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
+```
+
+```yaml
+"aws":
+  "region": "us-west-2"
+  "serviceName": "s3"
+  "substrateWebIdentity":
+    "roleArn": "arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev"
+    "audiences": ["sts.amazonaws.com"]
+```
+
+Look for: the actor role from step 1, and the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix.
+
+### 10.5 s3-signed-1 writes under its own prefix
+
+**[laptop]**
+
+```bash
+curl -s localhost:18085/creds | jq -c
+curl -s -X POST localhost:18085/put -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt","body":"written by s3-signed-1, signed by the gateway"}' | jq -c
+curl -s -X POST localhost:18085/list -d '{"prefix":"actor/aws-fed/s3-signed-1/"}' | jq -c
+curl -s -X POST localhost:18085/get -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt"}' | jq -c
+```
+
+```
+{"method":"env","accessKeyId":"AKIAPLACEHOLDER00000","expiration":null}
+{"put":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/notes.txt","bytes":45}
+{"keys":["actor/aws-fed/s3-signed-1/notes.txt"]}
+{"key":"actor/aws-fed/s3-signed-1/notes.txt","body":"written by s3-signed-1, signed by the gateway"}
+```
+
+Look for: still the placeholder key in the actor, and the put, listing, and get succeed, with the SDK's default settings. The gateway signed them with credentials for `s3-signed-1`'s own identity.
+
+### 10.6 A second signed actor reaches for the first's prefix
+
+**[laptop]**
+
+```bash
+ate create actor s3-signed-2 -a aws-fed --template s3-agent-signed
+ate create egress-policy s3-signed-2 -a aws-fed -f .state/egress-policy-signed.yaml
+./walkthrough.sh proxy s3-signed-2
+curl -s -X POST localhost:18086/put -d '{"key":"actor/aws-fed/s3-signed-2/notes.txt","body":"written by s3-signed-2"}' | jq -c
+curl -s -X POST localhost:18086/get -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt"}' | jq -r .error
+curl -s -X POST localhost:18086/list -d '{"prefix":"actor/aws-fed/s3-signed-1/"}' | jq -r .message
+```
+
+```
+{"put":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-2/notes.txt","bytes":22}
+AccessDenied
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-signed-2 is not authorized to perform: s3:ListBucket on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99" because no identity-based policy allows the s3:ListBucket action
+```
+
+Look for: the session `aws-fed.s3-signed-2` in the denial. The gateway signed `s3-signed-2`'s requests with `s3-signed-2`'s credentials, from the actor whose connection it carried, so `${sub}` resolves to its prefix, exactly as with the broker in 3.3.
+
+### 10.7 Large and multipart uploads
+
+**[laptop]**
+
+```bash
+curl -s -X POST localhost:18085/put -d '{"key":"actor/aws-fed/s3-signed-1/big.bin","size":5242880}' | jq -c
+curl -s -X POST localhost:18085/multipart -d '{"key":"actor/aws-fed/s3-signed-1/multi.bin"}' | jq -c
+```
+
+```
+{"put":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/big.bin","bytes":5242880}
+{"multipart":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/multi.bin","parts":2,"partSize":5242880}
+```
+
+Look for: both succeed. The patched gateway signs the payload hash the SDK declared and streams the body, so the 2 MiB buffer limit doesn't apply. The same works with `"payloadSigning":true` and `"checksum":"when_required"`.
+
+### 10.8 What gateway signing can't do: a presigned URL
+
+**[laptop]**
+
+```bash
+curl -s -X POST localhost:18085/presign -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt"}' | jq -c
+```
+
+```
+{"status":400,"body":"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidArgument</Code><Message>Only one auth mechanism allowed; only the X-Amz-Algorithm query parameter, Signature query string parameter or the Authorization header should be specified</Message><ArgumentName>Authorization</ArgumentName><ArgumentV"}
+```
+
+Look for: `Only one auth mechanism allowed`. The URL carries a signature the SDK made with the placeholder secret, and the gateway adds its own `Authorization`. A presigned URL is meant to be handed to someone without credentials, which needs the secret in the client. Gateway signing can't provide that by design.
+
+### 10.9 No egress rule for S3, and none for STS
+
+**[laptop]**
+
+```bash
+ate create actor s3-signed-3 -a aws-fed --template s3-agent-signed
+./walkthrough.sh proxy s3-signed-3
+curl -s -X POST localhost:18087/list -d '{"prefix":"actor/aws-fed/s3-signed-3/"}' | jq -r .message
+curl -s localhost:18085/whoami | jq -r .message
+```
+
+```
+Could not connect to the endpoint URL: "https://substrate-aws-fed-federation-databucket-v6zeoyhjlv99.s3.us-west-2.amazonaws.com/?list-type=2&prefix=actor%2Faws-fed%2Fs3-signed-3%2F&encoding-type=url"
+Could not connect to the endpoint URL: "https://sts.us-west-2.amazonaws.com/"
+```
+
+Look for: `s3-signed-3` has no egress policy, so DNS refuses S3, as for `s3-agent-3` in 5.2. And no signed actor can reach STS, so none can get credentials of its own.
+
+### 10.10 Suspend and resume: nothing to carry over
+
+**[laptop]**
+
+```bash
+ate suspend actor s3-signed-1 -a aws-fed --mode sync
+curl -s -X POST localhost:18085/list -d '{"prefix":"actor/aws-fed/s3-signed-1/"}' | jq -c
+ate get actor s3-signed-1 -a aws-fed
+```
+
+Look for: `ACTOR_STATE_SUSPENDED`, then the listing (the request resumed the actor), then `ACTOR_STATE_RUNNING`. Unlike step 6, the snapshot holds no AWS credentials. The gateway's cache has them, per actor, and the gateway exchanges again a minute before they expire.
+
+### 10.11 The requests the gateway signed
+
+**[laptop]**
+
+```bash
+./walkthrough.sh logs signing 30
+```
+
+```
+2026-12-08T00:21:51  200  POST   /actor/aws-fed/s3-signed-1/multi.bin?…                      aws-fed/s3-signed-1
+2026-12-08T00:26:26  200  PUT    /actor/aws-fed/s3-signed-2/notes.txt                          aws-fed/s3-signed-2
+2026-12-08T00:26:27  403  GET    /actor/aws-fed/s3-signed-1/notes.txt                          aws-fed/s3-signed-2
+2026-12-08T00:26:27  403  GET    /?…                                                         aws-fed/s3-signed-2
+2026-12-08T00:27:33  400  GET    /actor/aws-fed/s3-signed-1/notes.txt?…                      aws-fed/s3-signed-1
+2026-12-08T00:28:14  200  GET    /?…                                                         aws-fed/s3-signed-1
+```
+
+Look for: 200s for each actor's own prefix, the 403s from 10.6, and the 400 from 10.8. The gateway terminated TLS for S3, so unlike step 4.2 it logs every S3 request and the actor it came from.
+
+### 10.12 AssumeRoleWithWebIdentity in CloudTrail, last hour
+
+**[laptop]**
+
+```bash
+./walkthrough.sh trail 60
+```
+
+Output: pending; this run needs an AWS session.
+
+Look for: one `ok` event per signed actor, `user=actor/aws-fed/s3-signed-1` with `session=aws-fed.s3-signed-1`, and the same for `s3-signed-2`. These are the gateway's exchanges, so `from` is the cluster's egress address (your public address on kind), not the Lambda's.
+
+In the AWS console (us-west-2):
+- **CloudTrail → Event history**: Event name = `AssumeRoleWithWebIdentity`. The gateway's exchanges carry the same `userIdentity` (the actor's `sub`) as the broker's, from the cluster's address.
