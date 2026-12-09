@@ -42,7 +42,7 @@ There's no broker. The egress gateway, running AgentGateway with this POC's patc
 
 1. The actor's template has placeholder AWS keys, so its SDK signs S3 requests with worthless keys and never fetches credentials.
 2. The actor's egress policy has an `https` rule for S3, so the gateway terminates TLS, and the request reaches the gateway's signing route.
-3. The route removes the SDK's signature headers.
+3. The route removes the SDK's signature: `Authorization` (where the `Signature` is), `X-Amz-Date`, and `X-Amz-Security-Token`. It keeps `X-Amz-Content-SHA256`, which describes the body, and signs over it.
 4. The gateway mints the actor's JWT and passes it to STS `AssumeRoleWithWebIdentity`, which checks it exactly as for the broker and returns one-hour credentials for that actor. The gateway caches them per actor.
 5. The gateway signs the request with them and sends it to S3, where the same `${sub}` policy limits the actor to its own prefix.
 
