@@ -77,20 +77,38 @@ Every actor uses the same role and the same permissions policy, yet each one can
 
 ![One role and one policy: AWS fills in each session's sub, so s3-agent-1's session may reach only actor/aws-fed/s3-agent-1/* and s3-agent-2's only actor/aws-fed/s3-agent-2/*](diagrams/sub-isolation.png)
 
-### Where `sub` comes from
+### The role, complete
 
-The value is attached to the session, not to the request:
+This is everything on the actor role, as `aws iam get-role` and `aws iam get-role-policy` show it. Nothing else grants it anything: it has one inline policy and no attached managed policies.
 
-1. The egress gateway knows which actor holds the connection, from the `worker-for-actor` certificate `atunnel` presents.
-2. It mints a JWT for that actor: `sub=actor/aws-fed/s3-agent-1`.
-3. STS verifies the JWT in `AssumeRoleWithWebIdentity` and records its `sub` with the new session. The session's access key ID, `ASIA…`, now stands for that `sub`.
-4. Every request signed with that session's key carries the session's context. When AWS evaluates the role's policy for the request, `${d3l6degu2gkqs3.cloudfront.net:sub}` becomes `actor/aws-fed/s3-agent-1`.
+| Setting | Value |
+|---|---|
+| Name | `substrate-aws-fed-federation-ActorRole-aUT6u80ByLev` |
+| ARN | `arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev` |
+| Maximum session | 3600 seconds |
+| Inline policies | `own-prefix` |
+| Attached managed policies | none |
 
-A request can name any key it likes, but it can't change which session signed it. An actor can't get a session for another `sub` either: it never holds a JWT, and the gateway mints one only for the actor whose connection it carries.
+**Trust policy: who may get a session of the role.**
 
-### The policy
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"Federated": "arn:aws:iam::606469916935:oidc-provider/d3l6degu2gkqs3.cloudfront.net"},
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {"d3l6degu2gkqs3.cloudfront.net:aud": "sts.amazonaws.com"},
+        "StringLike": {"d3l6degu2gkqs3.cloudfront.net:sub": "actor/aws-fed/*"}
+      }
+    }
+  ]
+}
+```
 
-This is the actor role's whole permissions policy, as deployed (walkthrough 1.5):
+**Permissions policy `own-prefix`: what a session may do.**
 
 ```json
 {
@@ -113,32 +131,93 @@ This is the actor role's whole permissions policy, as deployed (walkthrough 1.5)
 }
 ```
 
-- **`ObjectsUnderOwnPrefix`** covers reading, writing, and deleting objects. Object actions apply to an object's ARN, `arn:aws:s3:::<bucket>/<key>`, so the variable goes in the `Resource`.
-- **`ListOwnPrefix`** covers listing. Listing is an action on the bucket, not on keys, so the resource is the bucket and the variable goes in a condition on the request's `prefix` parameter.
-- **Anything else is denied.** IAM allows only what some statement allows. There's no deny statement; a request that matches nothing gets `AccessDenied`.
+AWS evaluates the two policies at different times:
+
+1. **When someone calls `AssumeRoleWithWebIdentity`,** the trust policy decides whether to create a session at all.
+2. **On every request made with a session,** the permissions policy decides whether to allow it, with `${…:sub}` filled in from that session.
+
+Walkthrough step 7 can add an `aws:SourceIp` condition to both statements (`ALLOWED_SOURCE_CIDR`). It isn't there now.
+
+### Step 1: who gets a session (the trust policy)
+
+STS checks the JWT's signature against the issuer's keys, its `aud` against the condition, and its `sub` against `actor/aws-fed/*`. Results from the walkthrough:
+
+| JWT | Result | Where |
+|---|---|---|
+| `sub=actor/aws-fed/s3-agent-1`, `aud=sts.amazonaws.com`, minted by the gateway | session `aws-fed.s3-agent-1` | 3.1 |
+| `sub=actor/aws-fed/s3-signed-2`, minted by the gateway | session `aws-fed.s3-signed-2` | 9.15 |
+| `sub=actor/aws-fed-other/intruder-1`, minted by the gateway | `AccessDenied`: `Not authorized to perform sts:AssumeRoleWithWebIdentity`. `aws-fed-other/…` doesn't match `aws-fed/*`. | 5.4 |
+| claims `sub=actor/aws-fed/s3-agent-1`, but no key signed it | `InvalidIdentityToken`: STS rejects it before reading the trust policy | 5.1 |
+
+So any actor in atespace `aws-fed` gets a session, and nothing else does. Each session carries its actor's `sub`.
+
+### Where `sub` comes from
+
+The value is attached to the session, not to the request:
+
+1. The egress gateway knows which actor holds the connection, from the `worker-for-actor` certificate `atunnel` presents.
+2. It mints a JWT for that actor: `sub=actor/aws-fed/s3-agent-1`.
+3. STS verifies the JWT in `AssumeRoleWithWebIdentity` and records its `sub` with the new session. The session's access key ID, `ASIA…`, now stands for that `sub`.
+4. Every request signed with that session's key carries the session's context. When AWS evaluates the role's policy for the request, `${d3l6degu2gkqs3.cloudfront.net:sub}` becomes `actor/aws-fed/s3-agent-1`.
+
+A request can name any key it likes, but it can't change which session signed it. An actor can't get a session for another `sub` either: it never holds a JWT, and the gateway mints one only for the actor whose connection it carries.
+
+### Step 2: what each session may do (the permissions policy)
+
+The two statements in `own-prefix`:
+
+- **`ObjectsUnderOwnPrefix`** covers reading, writing, and deleting objects. Object actions apply to an object's ARN, `arn:aws:s3:::<bucket>/<key>`, so the variable goes in the `Resource`. For `s3-agent-1`'s session it reads `arn:aws:s3:::<bucket>/actor/aws-fed/s3-agent-1/*`.
+- **`ListOwnPrefix`** covers listing. Listing is an action on the bucket, not on keys, so the resource is the bucket and the variable goes in a condition on the request's `prefix` parameter. For `s3-agent-1`'s session, the prefix must match `actor/aws-fed/s3-agent-1/*`.
+- **Anything else is denied.** IAM allows only what some statement allows. There's no deny statement; a request no statement allows gets `AccessDenied`.
 
 The bucket's keys are laid out as `actor/<atespace>/<name>/` on purpose: that's exactly Substrate's `sub`, so `${…:sub}/*` is the actor's own prefix.
 
-### How AWS decides, request by request
+These requests were sent to AWS on 2026-12-09 with the real role sessions of two broker federation actors, using the AWS CLI with the credentials each actor's SDK held. Every row is AWS's actual answer.
 
-The same policy, evaluated for two sessions. The last column is what S3 answered in the walkthrough.
+**Allowed**
 
-| Session | Request | The policy, filled in | Result |
-|---|---|---|---|
-| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-1/*` | allowed (3.2) |
-| `aws-fed.s3-agent-1` | `ListObjectsV2` with prefix `actor/aws-fed/s3-agent-1/` | prefix must match `actor/aws-fed/s3-agent-1/*` | allowed (3.2) |
-| `aws-fed.s3-agent-2` | `GetObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
-| `aws-fed.s3-agent-2` | `PutObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
-| `aws-fed.s3-agent-2` | `ListObjectsV2` with prefix `actor/aws-fed/s3-agent-1/` | prefix must match `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
-| any actor's session | `ListObjectsV2` with no prefix, the whole bucket | prefix must match the actor's own | `AccessDenied` |
+| Session | Request | Why |
+|---|---|---|
+| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-1/notes.txt` | the key matches `actor/aws-fed/s3-agent-1/*` |
+| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-1/reports/2026/q4.csv` | `*` matches any depth below the prefix |
+| `aws-fed.s3-agent-1` | `GetObject actor/aws-fed/s3-agent-1/notes.txt` | same statement |
+| `aws-fed.s3-agent-1` | `DeleteObject actor/aws-fed/s3-agent-1/notes.txt` | same statement |
+| `aws-fed.s3-agent-1` | `ListObjectsV2`, prefix `actor/aws-fed/s3-agent-1/` | the prefix matches `actor/aws-fed/s3-agent-1/*` |
+| `aws-fed.s3-agent-1` | `ListObjectsV2`, prefix `actor/aws-fed/s3-agent-1/reports/` | so does a deeper prefix |
+| `aws-fed.s3-agent-2` | `PutObject actor/aws-fed/s3-agent-2/notes.txt` | its own session, its own prefix |
+| `aws-fed.s3-agent-1` | `sts:GetCallerIdentity` | needs no permission at all |
 
-The denial in 3.3 names the session, which is how you can tell which `sub` AWS used:
+**Denied, all with `AccessDenied`**
+
+| Session | Request | Why |
+|---|---|---|
+| `aws-fed.s3-agent-1` | `GetObject actor/aws-fed/s3-agent-2/notes.txt` | the key doesn't match `actor/aws-fed/s3-agent-1/*` |
+| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-2/notes.txt` | same |
+| `aws-fed.s3-agent-1` | `DeleteObject actor/aws-fed/s3-agent-2/notes.txt` | same |
+| `aws-fed.s3-agent-1` | `ListObjectsV2`, prefix `actor/aws-fed/s3-agent-2/` | the prefix doesn't match `actor/aws-fed/s3-agent-1/*` |
+| `aws-fed.s3-agent-1` | `ListObjectsV2`, prefix `actor/aws-fed/` | too broad: it would list every actor's keys |
+| `aws-fed.s3-agent-1` | `ListObjectsV2`, no prefix | no prefix, so the condition can't match |
+| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-10/notes.txt` | `s3-agent-10/` isn't under `s3-agent-1/`: the `/` in the pattern matters |
+| `aws-fed.s3-agent-1` | `PutObject gateway-signed/notes.txt` | outside `actor/…` entirely |
+| `aws-fed.s3-agent-1` | `PutObjectAcl actor/aws-fed/s3-agent-1/notes.txt` | its own object, but `s3:PutObjectAcl` isn't an allowed action |
+| `aws-fed.s3-agent-1` | `ListBuckets` | not an allowed action |
+| `aws-fed.s3-agent-1` | `sts:AssumeRole` on the actor role | not an allowed action, so a session can't get another session |
+| `aws-fed.s3-agent-2` | `GetObject actor/aws-fed/s3-agent-1/notes.txt` | the key doesn't match `actor/aws-fed/s3-agent-2/*` (also walkthrough 3.3) |
+| `aws-fed.s3-agent-2` | `ListObjectsV2`, prefix `actor/aws-fed/s3-agent-1/` | the prefix doesn't match `actor/aws-fed/s3-agent-2/*` |
+
+The denials name the session, which shows which `sub` AWS used:
 
 ```
-User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-agent-2 is not authorized to perform: s3:ListBucket on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99" because no identity-based policy allows the s3:ListBucket action
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-agent-1 is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-agent-2/notes.txt" because no identity-based policy allows the s3:GetObject action
 ```
 
-Gateway federation gives the same results (9.9): the gateway's session for `s3-signed-2` carries `sub=actor/aws-fed/s3-signed-2`, so the same policy applies.
+```
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-agent-1 is not authorized to perform: s3:ListBucket on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99" because no identity-based policy allows the s3:ListBucket action
+```
+
+Gateway federation gives the same answers. The gateway's session for `s3-signed-2` carries `sub=actor/aws-fed/s3-signed-2`, so its denial in 9.9 reads the same way.
+
+When we tried IAM's policy simulator (`aws iam simulate-custom-policy`) with `sub` given as a context value, it answered `implicitDeny` for every row, including the ones AWS allows. Test this kind of policy with real sessions, as above.
 
 ### Building other policies on `sub`
 
