@@ -160,7 +160,7 @@ The script validates the file with the image the gateway runs before applying it
 
 ## What AgentGateway needs: stock v1.8.1 and the patch
 
-Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch, one commit on `main` at `722c4f1bca` (`patches/0001-…`). Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
+Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/0001-…`): one commit on its own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
 
 | What gateway federation needs | Stock v1.8.1 | With the patch |
 |---|---|---|
@@ -170,7 +170,7 @@ Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It need
 | Sign boto3's default uploads (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) | no: `SignatureDoesNotMatch` (10.5) | yes: change 2 |
 | Bodies over 2 MiB, multipart uploads | no: refused by the 2 MiB buffer (10.7) | yes: streamed (9.10) |
 
-The patch is committed on branch `aws-web-identity` in `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it (walkthrough 9.1). Upstream, change 1 would be a new feature and change 2 a fix to existing AWS signing; phase 4 of [the plan](gateway-federation-plan.md) proposes them.
+The branch is checked out in a separate worktree, `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it (walkthrough 9.1). Upstream, change 1 would be a new feature and change 2 a fix to existing AWS signing; phase 4 of [the plan](gateway-federation-plan.md) proposes them.
 
 **Change 1: `substrateWebIdentity`, per-actor credentials.** Stock `backendAuth: aws` signs with the gateway's own AWS credentials, from explicit keys or the default provider chain, optionally followed by `AssumeRole`. It has no `AssumeRoleWithWebIdentity`, and the signer can't tell which actor a request belongs to. The patch:
 

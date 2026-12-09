@@ -100,5 +100,5 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | `broker/` | credentials broker for broker federation (Lambda) |
 | `actor/` | demo actor image |
 | `manifests/` | Substrate resources for the demo |
-| `patches/` | AgentGateway patches for gateway federation, on upstream `main` |
+| `patches/` | AgentGateway patch for gateway federation: branch `aws-web-identity`, based on upstream `main` |
 | `.state/` | generated config, fetched documents, proxy logs, the `ate-client` token (git-ignored) |

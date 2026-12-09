@@ -38,7 +38,7 @@ So stock AgentGateway can sign only with non-default SDK settings and small bodi
 
 ### Phase 2: gateway federation (done)
 
-Patch AgentGateway so the S3 route signs with each actor's own credentials, from `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT. Also, sign the payload hash the SDK declared instead of buffering the body. The patch is in `patches/`, on AgentGateway `main` at `722c4f1bca`. [gateway-federation.md](gateway-federation.md) describes it and the results.
+Patch AgentGateway so the S3 route signs with each actor's own credentials, from `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT. Also, sign the payload hash the SDK declared instead of buffering the body. The patch is in `patches/`: one commit on branch `aws-web-identity`, based on AgentGateway `main` at `722c4f1bca`. [gateway-federation.md](gateway-federation.md) describes it and the results.
 
 **Exit (met):** per-actor federation through the egress gateway with the same trust and prefixes as broker federation, no broker, and no AWS key in the actor.
 
