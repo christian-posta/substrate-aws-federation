@@ -86,12 +86,7 @@ AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
 
 **Where the URL comes from.** It's the broker's public address. AWS makes it up when we deploy the broker, and we write it into two Substrate resources: the actor's template, so the SDK knows where to fetch credentials, and the actor's egress policy, so the gateway knows which requests get the JWT.
 
-```
-AWS creates the broker      BrokerUrl = https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/
-        │
-        ├──► ActorTemplate env   AWS_CONTAINER_CREDENTIALS_FULL_URI = <that URL>   the SDK calls it
-        └──► EgressPolicy rule   https: hostnames: [<that host>]                  the gateway adds the JWT
-```
+![Where the broker URL comes from: the federation stack creates the broker's function URL and publishes it as BrokerUrl; scripts/60-deploy-actor.sh writes the full URL into the ActorTemplate, and walkthrough step 2.3 writes the host into each actor's EgressPolicy](docs/diagrams/broker-url.png)
 
 1. **AWS creates the address.** `scripts/50-aws-federation.sh` deploys the federation stack, which includes the broker as a Lambda function with a function URL (`AWS::Lambda::Url` in `aws/federation.yaml.tmpl`). AWS generates the URL, random part included, and the stack publishes it as the output `BrokerUrl`:
 

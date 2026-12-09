@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 470" width="1020" height="470" role="img" aria-label="Where the broker URL comes from: deploying the federation stack creates the broker Lambda with a function URL, which AWS generates and the stack publishes as the output BrokerUrl. scripts/60-deploy-actor.sh writes the full URL into the ActorTemplate as AWS_CONTAINER_CREDENTIALS_FULL_URI, so the actor's SDK fetches credentials from it. Walkthrough step 2.3 writes the host into each actor's EgressPolicy as an https rule that replaces Authorization with the actor JWT, so the gateway adds the JWT for it.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.h{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.out{fill:#ffffff;stroke:#8250df;stroke-opacity:.7}
+.ln{stroke:#1f2328;stroke-width:1.25;fill:none}.ah{fill:#1f2328}
+.u{fill:#8250df}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
+.box{fill:#161b22;stroke:#656c76}.out{fill:#0d1117;stroke:#ab7df8}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}.u{fill:#ab7df8}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+</defs>
+<rect class="bg" width="1020" height="470"/>
+<text x="20" y="28" class="t">Where the broker URL comes from, and where it goes</text>
+
+<!-- AWS: the federation stack -->
+<rect class="box" x="170" y="48" width="680" height="124" rx="6"/>
+<text x="510" y="72" text-anchor="middle" class="b">federation stack (AWS CloudFormation)</text>
+<text x="510" y="90" text-anchor="middle" class="n mu">deployed by scripts/50-aws-federation.sh; the broker is a Lambda function with a public function URL</text>
+<rect class="out" x="190" y="104" width="640" height="54" rx="5"/>
+<text x="510" y="124" text-anchor="middle" class="n mu">stack output BrokerUrl: AWS generates it, random part included</text>
+<text x="510" y="145" text-anchor="middle" class="m u">https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/</text>
+
+<!-- arrows -->
+<line class="ln" x1="400" y1="172" x2="255" y2="254" marker-end="url(#a)"/>
+<text x="296" y="206" text-anchor="end" class="b n h">the full URL</text>
+<text x="296" y="222" text-anchor="end" class="m mu h">scripts/60-deploy-actor.sh</text>
+<line class="ln" x1="620" y1="172" x2="765" y2="254" marker-end="url(#a)"/>
+<text x="728" y="206" class="b n h">the host only</text>
+<text x="728" y="222" class="n mu h">walkthrough step 2.3</text>
+
+<!-- ActorTemplate -->
+<rect class="box" x="20" y="256" width="470" height="146" rx="6"/>
+<text x="38" y="280" class="b">ActorTemplate s3-agent</text>
+<text x="38" y="298" class="m mu">manifests/actor-template.yaml.tmpl</text>
+<text x="38" y="324" class="m">AWS_CONTAINER_CREDENTIALS_FULL_URI:</text>
+<text x="52" y="341" class="m u">https://dcegz25…lambda-url.us-west-2.on.aws/</text>
+<text x="38" y="358" class="m">AWS_CONTAINER_AUTHORIZATION_TOKEN: placeholder</text>
+<text x="38" y="388" class="n">→ the actor's SDK fetches credentials from this URL</text>
+
+<!-- EgressPolicy -->
+<rect class="box" x="530" y="256" width="470" height="146" rx="6"/>
+<text x="548" y="280" class="b">EgressPolicy, one per actor</text>
+<text x="548" y="298" class="m mu">manifests/egress-policy.yaml.tmpl</text>
+<text x="548" y="324" class="m">https:</text>
+<text x="562" y="341" class="m">hostnames: [<tspan class="u">dcegz25…lambda-url.us-west-2.on.aws</tspan>]</text>
+<text x="562" y="358" class="m">replaceHeaders: Authorization ← actorJwt</text>
+<text x="548" y="388" class="n">→ the gateway terminates TLS for this host and adds the actor's JWT</text>
+
+<text x="20" y="436" class="n mu">Both must name the same host. A host the egress policy doesn't name is refused at DNS (walkthrough 5.2).</text>
+<text x="20" y="454" class="n mu">A new federation stack gets a new URL: ./walkthrough.sh up recreates the template, and step 2 recreates the egress policies.</text>
+</svg>
