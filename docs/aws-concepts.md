@@ -10,7 +10,7 @@ This POC depends on a handful of AWS pieces. This page defines each one and goes
   - its **permissions policy**, what a session of the role may do.
 
   This POC has one role for every actor, `substrate-aws-fed-federation-ActorRole-aUT6u80ByLev`, with `MaxSessionDuration: 3600`.
-- **Trust policy conditions on the JWT.** For a role assumed with a web identity, the trust policy names the OIDC provider as a `Federated` principal. It can test the JWT's claims through condition keys named after the issuer host. The actor role's trust policy (walkthrough 1.4):
+- **The actor role's trust policy.** This is the policy that decides who may get a session of the actor role. It has one statement (walkthrough 1.4):
 
   ```json
   "Principal": {"Federated": "arn:aws:iam::606469916935:oidc-provider/d3l6degu2gkqs3.cloudfront.net"},
@@ -21,7 +21,24 @@ This POC depends on a handful of AWS pieces. This page defines each one and goes
   }
   ```
 
-  Substrate sets `sub` to `actor/<atespace>/<name>`, so any actor in atespace `aws-fed` may assume the role and no other actor may (walkthrough 5.4).
+  Read it as: *allow `AssumeRoleWithWebIdentity` for a JWT from Substrate's issuer, if the JWT was minted for STS and names an actor in atespace `aws-fed`.*
+  - `Principal` names the OIDC provider, not an AWS account or user. The caller is whoever presents a JWT that this issuer signed.
+  - `Action` allows only `AssumeRoleWithWebIdentity`, so no AWS identity can use the role through `AssumeRole`.
+  - The `aud` condition requires a JWT minted for STS. An actor JWT minted for some other service, with a different audience, can't be replayed here.
+  - The `sub` condition is a wildcard match on the actor's name. Substrate sets `sub` to `actor/<atespace>/<name>`.
+
+  | JWT `sub` | Allowed? |
+  |---|---|
+  | `actor/aws-fed/s3-agent-1` | yes |
+  | `actor/aws-fed/s3-signed-2` | yes |
+  | `actor/aws-fed-other/intruder-1` | no: `aws-fed-other/…` doesn't match `aws-fed/*` (walkthrough 5.4) |
+  | a JWT signed by some other key | no: STS rejects the signature before reading the policy (walkthrough 5.1) |
+
+  So yes: any actor in atespace `aws-fed` may assume the role. Two things keep that safe:
+  - **The actor never makes the call itself.** It never holds a JWT. Only the egress gateway may mint actor JWTs, and only for the actor whose connection it carries. The broker or the gateway then calls STS with it. An actor can't get a JWT that names another actor.
+  - **Getting a session isn't getting access.** The trust policy only decides who gets in. The permissions policy (below) decides what each session may touch, and through `${sub}`, that's only the actor's own prefix.
+
+  To narrow who gets in, tighten the `sub` condition, for example `StringEquals` on `actor/aws-fed/s3-agent-1` for a role only that actor may use. The JWT carries no template or label to match on.
 - **Policy variables.** A permissions policy can include a value from the caller's session, written `${...}`, and AWS fills it in for each request. A web identity session carries the JWT's `sub` as `${d3l6degu2gkqs3.cloudfront.net:sub}`. The actor role's permissions use it to limit each session to its own prefix:
 
   ```
