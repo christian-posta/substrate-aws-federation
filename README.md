@@ -84,6 +84,20 @@ AWS_CONTAINER_CREDENTIALS_FULL_URI=https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lamb
 AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
 ```
 
+The URL is the broker's Lambda function URL. AWS generates it, random part included, when `scripts/50-aws-federation.sh` deploys the federation stack: an `AWS::Lambda::Url` resource in `aws/federation.yaml.tmpl`, published as the stack output `BrokerUrl`. Two places use it, both filled in from that output:
+
+- `scripts/60-deploy-actor.sh` reads `BrokerUrl` and writes it into the ActorTemplate in place of `__BROKER_URL__` (`manifests/actor-template.yaml.tmpl`).
+- Walkthrough step 2.3 writes its host into the actor's egress policy (`manifests/egress-policy.yaml.tmpl`), as the `https` rule that makes the gateway add the JWT.
+
+A new federation stack gets a new URL. `./walkthrough.sh status` flags a template that points at another broker, and `./walkthrough.sh up` recreates it; then run step 2 again for the egress policies. To see your URL:
+
+```bash
+aws cloudformation describe-stacks --stack-name substrate-aws-fed-federation \
+  --query "Stacks[0].Outputs[?OutputKey=='BrokerUrl'].OutputValue" --output text
+```
+
+or `eval "$(scripts/env.sh)"; echo "$BROKER_URL"`.
+
 This is the request boto3 sends, captured by running the actor image with the URL pointed at a local listener instead of the broker. `Host` is the listener's; the rest is as the SDK sends it:
 
 ```
