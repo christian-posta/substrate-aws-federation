@@ -2,6 +2,29 @@
 
 This POC depends on a handful of AWS pieces. This page defines each one and goes into the detail this POC needs, with the real values from the walkthrough. If you know IAM federation, skip to [how the two approaches use them](#how-the-two-approaches-use-them).
 
+## The pattern: OIDC federation
+
+This POC uses AWS's standard way to give a workload outside AWS a role session: you set up trust in an identity provider ahead of time, then exchange that provider's JWTs for role sessions at runtime. Google Cloud calls this workload identity federation. AWS calls it OIDC federation, or web identity federation.
+
+**Set up once, ahead of time** (walkthrough step 1; `scripts/10-aws-issuer.sh`, `40-publish-issuer.sh`, and `50-aws-federation.sh`):
+1. Publish the issuer: an OIDC discovery document and key set at a public HTTPS URL. Here, Substrate's actor JWT issuer, copied to CloudFront.
+2. Create an IAM OIDC identity provider for that issuer, with the audiences it accepts.
+3. Create a role whose trust policy allows `AssumeRoleWithWebIdentity` from that provider, with conditions on the JWT's `sub` and `aud`. Its permissions policy says what sessions may do.
+
+**At runtime, every time:** something presents a fresh JWT from that issuer to STS `AssumeRoleWithWebIdentity`. STS checks it against that setup and returns a role session. AWS never calls the workload, and no AWS key is stored anywhere.
+
+"Web identity" is historical. The call was first built for mobile and web apps signing users in with Google, Facebook, or Amazon, and AWS now points those apps to Cognito. Today it's mostly used by workloads:
+- EKS service account roles (IRSA): a pod's projected service account token is the JWT.
+- CI systems: GitHub Actions, GitLab, and Terraform Cloud mint an OIDC token per job.
+- Any Kubernetes cluster or SPIFFE deployment that publishes OIDC discovery. Substrate's actor JWTs in this POC are the same pattern.
+
+Related AWS options, for comparison. This POC uses none of them:
+- **EKS Pod Identity** (`AssumeRoleForPodIdentity`): EKS only, with no OIDC provider to set up. The README's [container credential provider](../README.md#the-container-credential-provider) section shows it.
+- **IAM Roles Anywhere:** the same idea with X.509 certificates instead of JWTs. It could fit Substrate's `worker-for-actor` certificates.
+- **`AssumeRoleWithSAML`:** for human single sign-on, not workloads.
+
+Substrate is the identity provider here, and AWS trusts its issuer. The two approaches differ only in who presents the actor's JWT to STS: the broker in broker federation, or the egress gateway in gateway federation. The rest of this page defines each piece.
+
 ## Who AWS trusts
 
 - **IAM OIDC identity provider.** An IAM resource that tells AWS to trust JWTs from one issuer. It holds the issuer URL and a list of allowed audiences (`ClientIdList`). This POC's provider is `arn:aws:iam::606469916935:oidc-provider/d3l6degu2gkqs3.cloudfront.net`, with audience `sts.amazonaws.com` (walkthrough 1.3). When STS gets a JWT from this issuer, it fetches the issuer's discovery document (`/.well-known/openid-configuration`) and key set (`jwks_uri`) and checks the signature. AWS must reach both over HTTPS with a publicly trusted certificate. Substrate's `ate-idp-server` serves them inside the cluster, so `scripts/40-publish-issuer.sh` copies them to S3 behind CloudFront. Nothing in AWS calls the cluster.
