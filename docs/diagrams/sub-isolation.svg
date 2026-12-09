@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 600" width="1020" height="600" role="img" aria-label="One role and one policy give a different answer per session. The role's policy allows objects under the bucket path ${issuer:sub}/*. For s3-agent-1's session, sub is actor/aws-fed/s3-agent-1, so AWS evaluates the policy as allowing actor/aws-fed/s3-agent-1/*: its own object is allowed and s3-agent-2's is denied. For s3-agent-2's session, sub is actor/aws-fed/s3-agent-2, so the same policy allows only actor/aws-fed/s3-agent-2/*: reading s3-agent-1's object is denied.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.h{paint-order:stroke;stroke:#ffffff;stroke-width:5px;stroke-linejoin:round}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.pol{fill:#ffffff;stroke:#8250df;stroke-width:1.5}
+.ln{stroke:#1f2328;stroke-width:1.25;fill:none}.ah{fill:#1f2328}
+.u{fill:#8250df}.ok{fill:#1a7f37}.no{fill:#cf222e}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}.box{fill:#161b22;stroke:#656c76}.pol{fill:#0d1117;stroke:#ab7df8}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}.u{fill:#ab7df8}.ok{fill:#3fb950}.no{fill:#ff7b72}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+</defs>
+<rect class="bg" width="1020" height="600"/>
+<text x="20" y="28" class="t">One role, one policy, a different answer for each actor's session</text>
+
+<!-- the policy -->
+<rect class="pol" x="200" y="46" width="620" height="78" rx="6"/>
+<text x="510" y="68" text-anchor="middle" class="b">The actor role's policy (one copy, shared by every actor)</text>
+<text x="510" y="92" text-anchor="middle" class="m">Allow s3:GetObject, s3:PutObject, s3:DeleteObject on</text>
+<text x="510" y="110" text-anchor="middle" class="m">arn:aws:s3:::&lt;bucket&gt;/<tspan class="u">${d3l6degu2gkqs3.cloudfront.net:sub}</tspan>/*</text>
+
+<!-- sessions -->
+<rect class="box" x="20" y="150" width="470" height="70" rx="6"/>
+<text x="38" y="172" class="b">s3-agent-1's session: <tspan class="m">aws-fed.s3-agent-1</tspan></text>
+<text x="38" y="192" class="m">sub = <tspan class="u">actor/aws-fed/s3-agent-1</tspan></text>
+<text x="38" y="210" class="n mu">from the JWT STS verified; AWS keeps it with the session</text>
+
+<rect class="box" x="530" y="150" width="470" height="70" rx="6"/>
+<text x="548" y="172" class="b">s3-agent-2's session: <tspan class="m">aws-fed.s3-agent-2</tspan></text>
+<text x="548" y="192" class="m">sub = <tspan class="u">actor/aws-fed/s3-agent-2</tspan></text>
+<text x="548" y="210" class="n mu">from the JWT STS verified; AWS keeps it with the session</text>
+
+<!-- arrows -->
+<line class="ln" x1="255" y1="220" x2="255" y2="262" marker-end="url(#a)"/>
+<text x="265" y="246" class="n mu h">AWS fills in the session's sub</text>
+<line class="ln" x1="765" y1="220" x2="765" y2="262" marker-end="url(#a)"/>
+<text x="775" y="246" class="n mu h">AWS fills in the session's sub</text>
+
+<!-- resolved policies -->
+<rect class="box" x="20" y="264" width="470" height="62" rx="6"/>
+<text x="38" y="286" class="b">The policy, as AWS evaluates it for this session</text>
+<text x="38" y="310" class="m">Allow … on &lt;bucket&gt;/<tspan class="u">actor/aws-fed/s3-agent-1</tspan>/*</text>
+
+<rect class="box" x="530" y="264" width="470" height="62" rx="6"/>
+<text x="548" y="286" class="b">The policy, as AWS evaluates it for this session</text>
+<text x="548" y="310" class="m">Allow … on &lt;bucket&gt;/<tspan class="u">actor/aws-fed/s3-agent-2</tspan>/*</text>
+
+<!-- requests -->
+<rect class="box" x="20" y="344" width="470" height="148" rx="6"/>
+<text x="38" y="366" class="b">Requests signed with this session</text>
+<text x="38" y="392" class="m">GET actor/aws-fed/s3-agent-1/notes.txt</text>
+<text x="38" y="410" class="n ok">✓ allowed: the key is under actor/aws-fed/s3-agent-1/</text>
+<text x="38" y="436" class="m">GET actor/aws-fed/s3-agent-2/notes.txt</text>
+<text x="38" y="454" class="n no">✗ AccessDenied: no statement allows that key</text>
+<text x="38" y="478" class="m">GET gateway-signed/hashed.txt     <tspan class="no" font-family="-apple-system,Helvetica,Arial,sans-serif" font-size="12">✗ AccessDenied</tspan></text>
+
+<rect class="box" x="530" y="344" width="470" height="148" rx="6"/>
+<text x="548" y="366" class="b">Requests signed with this session</text>
+<text x="548" y="392" class="m">GET actor/aws-fed/s3-agent-2/notes.txt</text>
+<text x="548" y="410" class="n ok">✓ allowed: the key is under actor/aws-fed/s3-agent-2/</text>
+<text x="548" y="436" class="m">GET actor/aws-fed/s3-agent-1/notes.txt</text>
+<text x="548" y="454" class="n no">✗ AccessDenied (walkthrough 3.3)</text>
+<text x="548" y="478" class="m">PUT actor/aws-fed/s3-agent-1/notes.txt  <tspan class="no" font-family="-apple-system,Helvetica,Arial,sans-serif" font-size="12">✗ AccessDenied</tspan></text>
+
+<text x="20" y="524" class="n mu">The value comes from the session, not from the request. A request can name any key, but it can't change whose session signed it,</text>
+<text x="20" y="542" class="n mu">and an actor can't get a session for another sub: it never holds a JWT, and the gateway mints one only for the actor whose connection it carries.</text>
+<text x="20" y="566" class="n mu">The bucket's keys are laid out as actor/&lt;atespace&gt;/&lt;name&gt;/ on purpose: that's exactly the sub, so ${…:sub}/* is the actor's own prefix.</text>
+</svg>

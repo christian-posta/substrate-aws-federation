@@ -68,8 +68,130 @@ Substrate is the identity provider here, and AWS trusts its issuer. The two appr
   arn:aws:s3:::<bucket>/${d3l6degu2gkqs3.cloudfront.net:sub}/*     →  actor/aws-fed/s3-agent-1/*
   ```
 
-  That's why one role serves every actor. The role decides what kind of access, and the JWT's `sub` decides where.
+  That's why one role serves every actor. The role decides what kind of access, and the JWT's `sub` decides where. [Per-actor isolation with `${sub}`](#per-actor-isolation-with-sub) goes through it with examples.
 - **`aws:SourceIp`.** A global condition key: the public address a request came from. Walkthrough step 7 adds it to the role's permissions so copied credentials work only from the cluster's egress address. It limits only what the policy grants: `sts:GetCallerIdentity` needs no permission, so it still works from anywhere. It's also absent for requests through a VPC endpoint, which is why the POC leaves the condition out entirely unless `ALLOWED_SOURCE_CIDR` is set.
+
+## Per-actor isolation with `${sub}`
+
+Every actor uses the same role and the same permissions policy, yet each one can reach only its own objects. The policy doesn't list actors. It names one path pattern with a variable in it, and AWS fills in the variable from the session that signed each request.
+
+![One role and one policy: AWS fills in each session's sub, so s3-agent-1's session may reach only actor/aws-fed/s3-agent-1/* and s3-agent-2's only actor/aws-fed/s3-agent-2/*](diagrams/sub-isolation.png)
+
+### Where `sub` comes from
+
+The value is attached to the session, not to the request:
+
+1. The egress gateway knows which actor holds the connection, from the `worker-for-actor` certificate `atunnel` presents.
+2. It mints a JWT for that actor: `sub=actor/aws-fed/s3-agent-1`.
+3. STS verifies the JWT in `AssumeRoleWithWebIdentity` and records its `sub` with the new session. The session's access key ID, `ASIA…`, now stands for that `sub`.
+4. Every request signed with that session's key carries the session's context. When AWS evaluates the role's policy for the request, `${d3l6degu2gkqs3.cloudfront.net:sub}` becomes `actor/aws-fed/s3-agent-1`.
+
+A request can name any key it likes, but it can't change which session signed it. An actor can't get a session for another `sub` either: it never holds a JWT, and the gateway mints one only for the actor whose connection it carries.
+
+### The policy
+
+This is the actor role's whole permissions policy, as deployed (walkthrough 1.5):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ObjectsUnderOwnPrefix",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99/${d3l6degu2gkqs3.cloudfront.net:sub}/*"
+    },
+    {
+      "Sid": "ListOwnPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99",
+      "Condition": {"StringLike": {"s3:prefix": ["${d3l6degu2gkqs3.cloudfront.net:sub}/*"]}}
+    }
+  ]
+}
+```
+
+- **`ObjectsUnderOwnPrefix`** covers reading, writing, and deleting objects. Object actions apply to an object's ARN, `arn:aws:s3:::<bucket>/<key>`, so the variable goes in the `Resource`.
+- **`ListOwnPrefix`** covers listing. Listing is an action on the bucket, not on keys, so the resource is the bucket and the variable goes in a condition on the request's `prefix` parameter.
+- **Anything else is denied.** IAM allows only what some statement allows. There's no deny statement; a request that matches nothing gets `AccessDenied`.
+
+The bucket's keys are laid out as `actor/<atespace>/<name>/` on purpose: that's exactly Substrate's `sub`, so `${…:sub}/*` is the actor's own prefix.
+
+### How AWS decides, request by request
+
+The same policy, evaluated for two sessions. The last column is what S3 answered in the walkthrough.
+
+| Session | Request | The policy, filled in | Result |
+|---|---|---|---|
+| `aws-fed.s3-agent-1` | `PutObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-1/*` | allowed (3.2) |
+| `aws-fed.s3-agent-1` | `ListObjectsV2` with prefix `actor/aws-fed/s3-agent-1/` | prefix must match `actor/aws-fed/s3-agent-1/*` | allowed (3.2) |
+| `aws-fed.s3-agent-2` | `GetObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
+| `aws-fed.s3-agent-2` | `PutObject actor/aws-fed/s3-agent-1/notes.txt` | objects under `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
+| `aws-fed.s3-agent-2` | `ListObjectsV2` with prefix `actor/aws-fed/s3-agent-1/` | prefix must match `actor/aws-fed/s3-agent-2/*` | `AccessDenied` (3.3) |
+| any actor's session | `ListObjectsV2` with no prefix, the whole bucket | prefix must match the actor's own | `AccessDenied` |
+
+The denial in 3.3 names the session, which is how you can tell which `sub` AWS used:
+
+```
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-agent-2 is not authorized to perform: s3:ListBucket on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99" because no identity-based policy allows the s3:ListBucket action
+```
+
+Gateway federation gives the same results (9.9): the gateway's session for `s3-signed-2` carries `sub=actor/aws-fed/s3-signed-2`, so the same policy applies.
+
+### Building other policies on `sub`
+
+The same idea works for anything whose resource name or request parameters can contain the actor's `sub`. These examples aren't deployed in the POC; they show the shape. `<issuer>` stands for `d3l6degu2gkqs3.cloudfront.net`.
+
+**A shared area next to the private one.** Every actor may read `shared/`, and only its own prefix is writable. A statement without the variable applies to every session of the role:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "s3:GetObject",
+  "Resource": "arn:aws:s3:::<bucket>/shared/*"
+}
+```
+
+**One role for several atespaces, with an area per atespace.** Policy variables replace the whole value, so a policy can't pull the atespace out of `sub`. It can match `sub` with a wildcard in a condition instead. Here the role's trust policy allows `actor/team-a/*` and `actor/team-b/*`, and only team A's actors may read `teams/team-a/`:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "s3:GetObject",
+  "Resource": "arn:aws:s3:::<bucket>/teams/team-a/*",
+  "Condition": {"StringLike": {"<issuer>:sub": "actor/team-a/*"}}
+}
+```
+
+**DynamoDB items keyed by actor.** If a table's partition key is the actor's `sub`, `dynamodb:LeadingKeys` limits each actor to its own items:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"],
+  "Resource": "arn:aws:dynamodb:us-west-2:606469916935:table/actor-state",
+  "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["${<issuer>:sub}"]}}
+}
+```
+
+**Secrets per actor.** Secrets Manager names can contain `/`, so secrets named after the actor's `sub` can be limited the same way as S3 keys:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "secretsmanager:GetSecretValue",
+  "Resource": "arn:aws:secretsmanager:us-west-2:606469916935:secret:${<issuer>:sub}/*"
+}
+```
+
+### Limits
+
+- **Only standard claims are available.** AWS exposes a few standard claims from an OIDC JWT, such as `sub` and `aud`, as condition keys and variables. It doesn't expose custom claims, so Substrate's `actor.ate.dev` claim, with the actor's UID, can't be used in a policy.
+- **No string functions.** A variable stands for the whole `sub`. Matching part of it, such as the atespace, takes a wildcard condition like the one above.
+- **`sub` names the actor, not one incarnation of it.** It's `actor/<atespace>/<name>`, with no UID. An actor deleted and created again with the same name gets the same `sub`, so it can reach the objects its predecessor left. Clean up an actor's prefix when you delete it, or don't reuse names.
+- **The key layout has to follow `sub`.** Isolation works because the objects live under the actor's `sub`. An object an actor wrote somewhere else isn't covered by `${sub}` at all.
 
 ## Getting credentials: STS
 
