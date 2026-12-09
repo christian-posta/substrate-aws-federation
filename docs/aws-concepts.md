@@ -59,13 +59,41 @@ This POC depends on a handful of AWS pieces. This page defines each one and goes
   ```
 
   Both approaches name the session `<atespace>.<actor>`, so an `AccessDenied` says which actor was refused (walkthrough 3.3, 10.6).
-- **`AssumeRoleWithWebIdentity`.** The STS call at the center of this POC. It trades a JWT for a role session. The request carries the role ARN, a session name, the JWT, and optionally a duration (900 seconds up to the role's `MaxSessionDuration`). STS checks:
+- **`AssumeRoleWithWebIdentity`.** The STS call at the center of this POC. It trades a JWT for temporary credentials for a role. It doesn't touch S3 or any other service: it's how you get credentials, and the credentials are what call S3, within the role's permissions.
+
+  The request carries the role ARN, a session name, the JWT, and optionally a duration (900 seconds up to the role's `MaxSessionDuration`). The same call from the AWS CLI:
+
+  ```bash
+  aws sts assume-role-with-web-identity \
+    --role-arn arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev \
+    --role-session-name aws-fed.s3-agent-1 \
+    --web-identity-token eyJhbGciOiJSUzI1NiIs…   # the actor JWT
+  ```
+
+  STS checks:
   1. the JWT's `iss` matches an OIDC provider in the role's account;
   2. the signature, against the issuer's key set;
   3. `exp`, and `aud` against the provider's audiences;
   4. the role's trust policy, including the `sub` and `aud` conditions.
 
-  Then it returns temporary credentials. The call is **unsigned**: the caller needs no AWS credentials, only a JWT that passes those checks. That's what lets the broker hold no credentials, and the egress gateway too. It also means anyone who holds a valid JWT can make the call, which is why the actor never holds one.
+  Then it returns a role session. The key ID and expiry are from the walkthrough run; the secret and session token are cut:
+
+  ```json
+  {
+    "Credentials": {
+      "AccessKeyId": "ASIAY2NDMRED4KSY6NFA",
+      "SecretAccessKey": "…",
+      "SessionToken": "…",
+      "Expiration": "2026-12-05T00:53:11Z"
+    },
+    "AssumedRoleUser": {"Arn": "arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/aws-fed.s3-agent-1"},
+    "SubjectFromWebIdentityToken": "actor/aws-fed/s3-agent-1"
+  }
+  ```
+
+  Whoever holds those three credential values can sign AWS requests as that session until it expires, and do only what the role's permissions policy allows. AWS keeps the JWT's `sub` with the session, which is how `${sub}` in that policy resolves to the actor's own prefix. To keep going after it expires, the caller calls again with a fresh JWT.
+
+  The call is **unsigned**: the caller needs no AWS credentials, only a JWT that passes those checks. That's what lets a workload outside AWS get AWS credentials with no AWS key stored anywhere, and it's why the broker holds no credentials, and the egress gateway doesn't either. EKS service account roles (IRSA) and GitHub Actions' OIDC login work the same way. It also means anyone who holds a valid JWT can make the call, which is why the actor never holds one. In broker federation the broker makes the call (`broker/app.py`); in gateway federation the egress gateway does.
 - **`AssumeRole`.** The ordinary way to assume a role. Unlike `AssumeRoleWithWebIdentity`, the caller signs it with AWS credentials it already has, and the role's trust policy names AWS principals. The POC uses it only in step 9's shared-session experiment: `scripts/72-gateway-config.sh shared-session` runs `aws sts assume-role` with your own AWS session, and the test role trusts any principal in the account.
 - **`GetCallerIdentity`.** Returns the ARN of whoever signed the request. It needs no permissions. The actor's `/whoami` route uses it to show which session the SDK holds.
 
