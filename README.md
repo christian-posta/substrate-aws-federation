@@ -46,7 +46,7 @@ There's no broker. The egress gateway, running AgentGateway with this POC's patc
 4. The gateway mints the actor's JWT and passes it to STS `AssumeRoleWithWebIdentity`, which checks it exactly as for the broker and returns one-hour credentials for that actor. The gateway caches them per actor.
 5. The gateway signs the request with them and sends it to S3, where the same `${sub}` policy limits the actor to its own prefix.
 
-The actor never holds anything worth copying, and the gateway logs every S3 request with the actor that made it. It needs a patched AgentGateway and a hand-edited gateway configuration, and presigned URLs stop working. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in detail: the actor's template and policy, an S3 request captured before and after the gateway, the signing route, what the patch changes, and what we proved. Walkthrough step 9 runs it (`./walkthrough.sh gateway`). Step 10 is an optional experiment with stock AgentGateway.
+The actor never holds anything worth copying, and the gateway logs every S3 request with the actor that made it. It doesn't work on stock AgentGateway 1.8.1: it needs [two changes in AgentGateway](docs/gateway-federation.md#what-agentgateway-needs-stock-v181-and-the-patch), in this POC's patch, plus a hand-edited gateway configuration. Presigned URLs stop working. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in detail: the actor's template and policy, an S3 request captured before and after the gateway, the signing route, what the patch changes, and what we proved. Walkthrough step 9 runs it (`./walkthrough.sh gateway`). Step 10 is an optional experiment with stock AgentGateway.
 
 ## Run it
 

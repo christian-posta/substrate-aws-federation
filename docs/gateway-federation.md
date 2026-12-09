@@ -158,9 +158,19 @@ backends:
 
 The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. A supported way to configure this is phase 3 of [the plan](gateway-federation-plan.md).
 
-## What the patch changes in AgentGateway
+## What AgentGateway needs: stock v1.8.1 and the patch
 
-Stock AgentGateway (v1.8.1, and `main`) already signs with SigV4 through `backendAuth: aws`, but it can't do gateway federation. The patch is one commit on `main` at `722c4f1bca` (`patches/0001-…`). It's committed on branch `aws-web-identity` in `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it.
+Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch, one commit on `main` at `722c4f1bca` (`patches/0001-…`). Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
+
+| What gateway federation needs | Stock v1.8.1 | With the patch |
+|---|---|---|
+| Remove the SDK's signature headers | yes: `requestHeaderModifier`, configuration only | the same |
+| Sign S3 requests in the gateway | yes: `backendAuth: aws` | the same |
+| Credentials for each actor, from its JWT | no: only the gateway's own credentials, shared by every actor (step 10) | yes: change 1, `substrateWebIdentity` |
+| Sign boto3's default uploads (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) | no: `SignatureDoesNotMatch` (10.5) | yes: change 2 |
+| Bodies over 2 MiB, multipart uploads | no: refused by the 2 MiB buffer (10.7) | yes: streamed (9.10) |
+
+The patch is committed on branch `aws-web-identity` in `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it (walkthrough 9.1). Upstream, change 1 would be a new feature and change 2 a fix to existing AWS signing; phase 4 of [the plan](gateway-federation-plan.md) proposes them.
 
 **Change 1: `substrateWebIdentity`, per-actor credentials.** Stock `backendAuth: aws` signs with the gateway's own AWS credentials, from explicit keys or the default provider chain, optionally followed by `AssumeRole`. It has no `AssumeRoleWithWebIdentity`, and the signer can't tell which actor a request belongs to. The patch:
 
