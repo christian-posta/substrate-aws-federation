@@ -9,12 +9,12 @@ Broker federation (the README, walkthrough steps 1 to 8) stays as the baseline: 
 | Phase | State | Walkthrough |
 |---|---|---|
 | 0: keep broker federation as the baseline | done | steps 1 to 8 |
-| 1: the shared-session experiment, stock AgentGateway | built; the run is pending (it needs an AWS session) | step 9 |
-| 2: gateway federation, patched AgentGateway | done, verified 2026-12-07 | step 10 |
+| 1: the shared-session experiment, stock AgentGateway | done, run 2026-12-09: change 2 is needed | step 10 |
+| 2: gateway federation, patched AgentGateway | done, verified 2026-12-07 | step 9 |
 | 3: a supported configuration surface | not started; follows enterprise-kagent#974 | |
 | 4: hardening and write-up | not started | |
 
-Still to capture with an AWS session: step 9's outputs (9.8 to 9.10) and step 10's CloudTrail rows (10.12).
+All walkthrough outputs are captured, including step 9's CloudTrail rows (9.15, 2026-12-09).
 
 ## Phases
 
@@ -22,13 +22,19 @@ Still to capture with an AWS session: step 9's outputs (9.8 to 9.10) and step 10
 
 The README presents broker federation as the working approach. Its walkthrough (steps 1 to 8) works on AgentGateway v1.7.0, v1.8.1, and the patched build.
 
-### Phase 1: the shared-session experiment (built, run pending)
+### Phase 1: the shared-session experiment (done)
 
 The question: can stock AgentGateway sign S3 requests from an actor that holds only placeholders? Stock `backendAuth: aws` gets one hour of explicit credentials for a test role (`scripts/71-shared-session-role.sh`, `scripts/72-gateway-config.sh shared-session`), shared by every actor. No code changes, and no per-actor identity at AWS.
 
-Walkthrough step 9 tests a put and list with the SDK's defaults (9.8), with payload signing (9.9), and a 5 MiB put (9.10). Expected: the default put fails with `SignatureDoesNotMatch`, because the SDK declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` while AgentGateway signs the body's hash. The list may work: it declares the empty body's hash. With `payloadSigning` and `checksum: when_required`, the SDK declares the body's hash, so the put works. The 5 MiB put is refused by the 2 MiB buffer. That's the evidence for change 2.
+Walkthrough step 10 tests a put and list with the SDK's defaults (10.5), a put where the SDK declares the body's hash (10.6), and a 5 MiB put (10.7). Results on stock v1.8.1, 2026-12-09:
 
-**Exit:** step 9's outputs recorded, and change 2 confirmed or dropped.
+- The default put fails with `SignatureDoesNotMatch`: the SDK declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, and AgentGateway signs the body's hash. The list works, because it declares the empty body's hash.
+- With `payloadSigning` and `checksum: when_required`, the SDK declares the body's hash, and the put works.
+- The 5 MiB put gets a 500 from the gateway: `request body exceeds buffer limit of 2097152 bytes`.
+
+So stock AgentGateway can sign only with non-default SDK settings and small bodies. Change 2 is needed.
+
+**Exit (met):** step 10's outputs recorded, and change 2 confirmed.
 
 ### Phase 2: gateway federation (done)
 

@@ -2,10 +2,10 @@
 # Adds or removes the egress gateway's S3 signing route (docs/gateway-federation.md)
 # in ConfigMap atenet-egress-agentgateway-config, then restarts atenet-egress.
 #   off             the configuration Substrate shipped
-#   shared-session  the experiment in walkthrough step 9: stock AgentGateway signs every
+#   shared-session  the experiment in walkthrough step 10: stock AgentGateway signs every
 #                   actor's requests with one hour of credentials for one test role
 #                   (scripts/71-shared-session-role.sh)
-#   web-identity    gateway federation, walkthrough step 10: patched AgentGateway mints
+#   web-identity    gateway federation, walkthrough step 9: patched AgentGateway mints
 #                   each actor's JWT and signs with that actor's credentials from
 #                   AssumeRoleWithWebIdentity on the actor role
 # The route matches the S3 hosts, keeps substrateEgress (actor authorization and
@@ -34,7 +34,9 @@ case "${mode}" in
   off)
     cp "${orig}" "${out}"
     ;;
-XX
+  shared-session)
+    role_arn="$(stack_output "${SHARED_SESSION_STACK}" SharedSessionRoleArn)"
+    [[ "${role_arn}" == arn:* ]] || die "no test role; run scripts/71-shared-session-role.sh"
     log "Assuming ${role_arn} for one hour"
     creds="$(aws sts assume-role --role-arn "${role_arn}" --role-session-name egress-gateway-shared \
       --duration-seconds 3600 --query Credentials --output json)"
@@ -90,5 +92,5 @@ docker run --rm -e POD_IP=127.0.0.1 \
 log "Applying ${cm} (${mode})"
 k -n ate-system create configmap "${cm}" --from-file=config.yaml="${out}" --dry-run=client -o yaml | k replace -f -
 k -n ate-system rollout restart deploy/atenet-egress
-k -n ate-system rollout status deploy/atenet-egress --timeout=180s
+rollout atenet-egress
 echo "rendered configuration: ${out}"

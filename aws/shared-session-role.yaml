@@ -1,10 +1,10 @@
-# The shared-session experiment (walkthrough step 9): a role whose temporary
+# The shared-session experiment (walkthrough step 10): a role whose temporary
 # credentials stock AgentGateway signs every actor's S3 requests with. Principals
 # in this account may assume it, if their own policy allows; its permissions cover
-# one prefix of the data bucket. Gateway federation (step 10) signs with each
+# one prefix of the data bucket. Gateway federation (step 9) signs with each
 # actor's session of the actor role instead.
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Substrate actor AWS federation POC, shared-session test role (walkthrough step 9)
+Description: Substrate actor AWS federation POC, shared-session test role (walkthrough step 10)
 
 Parameters:
   DataBucketName:

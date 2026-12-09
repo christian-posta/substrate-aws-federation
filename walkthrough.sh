@@ -3,6 +3,7 @@
 #
 #   ./walkthrough.sh [STEPS] [--yes [--all]] [--no-setup] [--list]   the walkthrough (the default)
 #     STEPS       3 (only step 3), 3- (step 3 to the end), 2-4, or a list: 1,6. Default: all.
+#                 broker: steps 1-8, broker federation. gateway: step 9, gateway federation.
 #                 "Before you start" (./walkthrough.sh up, then reset) runs first, unless --no-setup.
 #     --list      print the steps and exit
 #     --yes       don't stop at prompts: run the quick commands, skip the long ones (marked ⏱) and CloudShell's
@@ -39,8 +40,8 @@ TITLES=(
 	"Credentials across suspend, resume, and expiry"
 	"Lock the credentials to the egress address"
 	"What AWS saw: the broker log and CloudTrail"
-	"Gateway federation, experiment: stock AgentGateway signs with one shared session"
-	"Gateway federation: the gateway signs with each actor's own web identity"
+	"Gateway federation: the egress gateway signs with each actor's own web identity"
+	"Optional experiment: stock AgentGateway signs with one shared session"
 )
 LAST=$((${#TITLES[@]} - 1))
 
@@ -48,7 +49,7 @@ if [ -t 1 ]; then B=$'\033[1m' D=$'\033[2m' Y=$'\033[33m' C=$'\033[36m' G=$'\033
 W=$(($(tput cols 2>/dev/null || echo 110) - 8)); [ "$W" -gt 112 ] && W=112
 die() { echo "$*" >&2; exit 1; }
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 for a in "$@"; do
 	case "$a" in
 	-h | --help) usage; exit 0 ;;
@@ -119,9 +120,14 @@ source_lock() { # the CIDR the role is locked to, or nothing
 agw_image() { k -n ate-system get deploy atenet-egress -o jsonpath='{.spec.template.spec.containers[?(@.name=="agentgateway")].image}' 2>/dev/null; }
 
 signing_mode() { # off, shared-session, or web-identity: the egress gateway's S3 signing route (scripts/72-gateway-config.sh)
-	k -n ate-system get configmap atenet-egress-agentgateway-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null |
-		yq '[.binds[].listeners[].routes[]? | select(.name == "aws-s3-signing") | .backends[0].policies.backendAuth.aws] | .[0] |
-			select(. != null) | (has("substrateWebIdentity") | select(.) | "web-identity") // "shared-session"' 2>/dev/null | grep . || echo off
+	local cfg auth
+	cfg=$(k -n ate-system get configmap atenet-egress-agentgateway-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null)
+	auth=$(yq -o json -I0 '[.binds[].listeners[].routes[]? | select(.name == "aws-s3-signing") | .backends[0].policies.backendAuth.aws]' <<<"$cfg" 2>/dev/null)
+	case "$auth" in
+	"" | "[]") echo off ;;
+	*substrateWebIdentity*) echo web-identity ;;
+	*) echo shared-session ;;
+	esac
 }
 
 template_env() { # template_env NAME: one env value of the s3-agent template in $ATESPACE
@@ -163,7 +169,7 @@ status() {
 		v=$(agw_image)
 		case "$v" in
 		"$AGW_IMAGE") ok "AgentGateway" "${v%%@*} (scripts/70-agentgateway.sh)" ;;
-		*/agentgateway:awsfed-*) ok "AgentGateway" "${v%%@*}, with patches/ (step 10)" ;;
+		*/agentgateway:awsfed-*) ok "AgentGateway" "${v%%@*}, with patches/ (step 9)" ;;
 		*) no "AgentGateway" "${v%%@*}, want ${AGW_IMAGE%%@*} (scripts/70-agentgateway.sh)"; NEED_AGW=true ;;
 		esac
 		info "S3 signing route" "$(signing_mode) (scripts/72-gateway-config.sh; reset turns it off)"
@@ -197,7 +203,7 @@ status() {
 			no "ActorTemplate s3-agent" "points at another broker"; NEED_DEPLOY=true NEED_REPLACE=true
 		else ok "ActorTemplate s3-agent" "golden snapshot $tag"; fi
 		tag=$(ate get actor-template s3-agent-signed -a "$ATESPACE" -o json 2>/dev/null | jq -r '.status.goldenSnapshotStatus.goldenTag.name // empty')
-		info "ActorTemplate s3-agent-signed" "${tag:+golden snapshot $tag}${tag:-not created (step 9 creates it)}"
+		if [ -n "$tag" ]; then info "ActorTemplate s3-agent-signed" "golden snapshot $tag"; else info "ActorTemplate s3-agent-signed" "not created (step 9 creates it)"; fi
 		actors=$( { actor_names "$ATESPACE"; actor_names "$OTHER" | sed "s|^|$OTHER/|"; } | tr '\n' ' ')
 		info "actors" "${actors:-none}${actors:+(reset deletes them)}"
 		p=$(proxy_list | tr '\n' ' ')
@@ -411,6 +417,8 @@ for a in "$@"; do
 	--all) ALL=true ;;
 	--no-setup) SETUP=false ;;
 	[0-9]*) SPEC=$a ;;
+	broker) SPEC=1-8 ;;
+	gateway) SPEC=9 ;;
 	*) die "unknown argument $a (see --help)" ;;
 	esac
 done
@@ -740,21 +748,21 @@ fi
 
 # ================================================================================================ Step 9
 if want 9; then
-	step 9 "Steps 1 to 8 are broker federation: the actor's SDK fetches AWS credentials from the broker and signs its own requests, so the actor holds them for up to an hour. Steps 9 and 10 are gateway federation (docs/gateway-federation.md): the actor gets placeholder keys, and the egress gateway removes the SDK's signature and signs again. This step is an experiment, not federation: stock AgentGateway signs every actor's requests with one shared session of a test role, to see what released AgentGateway can do."
-	run "Stock AgentGateway in the egress gateway" "scripts/70-agentgateway.sh" \
-		"agentgateway:v1.8.1 on atenet-egress and atenet-router (Substrate v1.0.1 ships v1.7.0; reinstalling puts that back)"
-	run "A test role for the gateway" "scripts/71-shared-session-role.sh" \
-		"Successfully created/updated stack, then the role's ARN. It reaches only gateway-signed/ in the bucket." "≈1 min"
-	run "Give the gateway one hour of the role's credentials" "scripts/72-gateway-config.sh shared-session" \
-		"Configuration is valid! · configmap … configured · deployment \"atenet-egress\" successfully rolled out"
+	step 9 "Steps 1 to 8 are broker federation: the actor's SDK fetches AWS credentials from the broker and signs its own requests, so the actor holds them for up to an hour. This step is gateway federation (docs/gateway-federation.md): the actor gets placeholder keys, and the egress gateway, running AgentGateway with this POC's patch, mints each actor's JWT, exchanges it at STS AssumeRoleWithWebIdentity, and signs the actor's S3 requests with that actor's own credentials. It needs only what 'Before you start' sets up, so ./walkthrough.sh gateway runs it on its own."
+	run "Build AgentGateway with the patches" "scripts/73-build-agentgateway.sh | tee .state/agw-image.txt" \
+		"Finished \`quick-release\` profile, then localhost:5001/agentgateway:awsfed-<commit>@sha256:…
+needs an AgentGateway checkout with patches/ applied (AGW_SRC; see the script's header)" "≈5 min, ≈25 the first time"
+	run "Run it in the egress gateway and the router" "AGW_IMAGE=\"\$(tail -1 .state/agw-image.txt)\" scripts/70-agentgateway.sh" \
+		"Setting atenet-egress to localhost:5001/agentgateway:awsfed-… · successfully rolled out"
+	run "Sign with each actor's web identity" "scripts/72-gateway-config.sh web-identity" \
+		"Configuration is valid! (stock AgentGateway rejects substrateWebIdentity) · successfully rolled out"
 	cmd X <<'EOF'
-yq '.binds[0].listeners[0].routes[0] | {"name": .name, "hostnames": .hostnames, "removes": .policies.requestHeaderModifier.remove, "signsWith": (.backends[0].policies.backendAuth.aws | del(.secretAccessKey, .sessionToken))}' .state/egress-config.shared-session.yaml
+yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
 EOF
-	run "The signing route" "$X" \
-		"a copy of the gateway's catch-all route, limited to the S3 hosts: it keeps substrateEgress (the actor's egress policy still applies)
-removes the SDK's signature headers · backendAuth.aws: the test role's ASIA… key, region, service s3"
+	run "The signing route: a role, no keys" "$X" \
+		"aws: region, serviceName s3, substrateWebIdentity: the actor role's ARN, audience sts.amazonaws.com. No keys."
 	run "A template with placeholder keys" "TEMPLATE=s3-agent-signed scripts/60-deploy-actor.sh" \
-		"Creating ActorTemplate s3-agent-signed, then its golden snapshot" "≈1 min"
+		"Creating ActorTemplate s3-agent-signed, then its golden snapshot (about a minute), or \"already exists\""
 	cmd X <<'EOF'
 ate get actor-template s3-agent-signed -a aws-fed -o json | jq -c '.. | objects | select(has("env")) | .env[] | select(.name | startswith("AWS_"))'
 sed -e "s|__AWS_REGION__|$AWS_REGION|g" manifests/egress-policy-signed.yaml.tmpl > .state/egress-policy-signed.yaml
@@ -772,44 +780,12 @@ EOF
 	run "A signed actor" "$X" \
 		"127.0.0.1:18085 → aws-fed/s3-signed-1 · method env, accessKeyId AKIAPLACEHOLDER00000: all the SDK has"
 	cmd X <<'EOF'
-curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/notes.txt","body":"signed by stock AgentGateway"}' | jq -c
-curl -s -X POST localhost:18085/list -d '{"prefix":"gateway-signed/"}' | jq -c
-EOF
-	run "S3, with the SDK's default settings" "$X" \
-		"__P1_DEFAULT__"
-	run "The same put, with the SDK declaring the body's hash" \
-		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/hashed.txt\",\"body\":\"signed by stock AgentGateway\",\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
-		"__P1_HASHED__"
-	run "A 5 MiB put, over the gateway's 2 MiB buffer" \
-		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/big.bin\",\"size\":5242880,\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
-		"__P1_BIG__"
-	run "The requests the gateway signed" "./walkthrough.sh logs signing 10" \
-		"one line per S3 request on the aws-s3-signing route, with its status and the actor it came from"
-fi
-
-# ================================================================================================ Step 10
-if want 10; then
-	step 10 "Gateway federation. Step 9's gateway signs every actor's requests with one shared session, and AWS can't tell the actors apart. This step patches AgentGateway (patches/, from upstream main) so the gateway mints each actor's JWT, exchanges it at STS AssumeRoleWithWebIdentity, and signs with that actor's own credentials: the trust and per-actor prefixes of steps 1-3, with no broker and no AWS key in the actor."
-	run "Build AgentGateway with the patches" "scripts/73-build-agentgateway.sh | tee .state/agw-image.txt" \
-		"Finished \`quick-release\` profile, then localhost:5001/agentgateway:awsfed-<commit>@sha256:…
-needs an AgentGateway checkout with patches/ applied (AGW_SRC; see the script's header)" "≈5 min, ≈25 the first time"
-	run "Run it in the egress gateway and the router" "AGW_IMAGE=\"\$(tail -1 .state/agw-image.txt)\" scripts/70-agentgateway.sh" \
-		"Setting atenet-egress to localhost:5001/agentgateway:awsfed-… · successfully rolled out"
-	run "Sign with each actor's web identity" "scripts/72-gateway-config.sh web-identity" \
-		"Configuration is valid! (stock AgentGateway rejects substrateWebIdentity) · successfully rolled out"
-	cmd X <<'EOF'
-yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
-EOF
-	run "The route holds no credentials now" "$X" \
-		"aws: region, serviceName s3, substrateWebIdentity: the actor role's ARN, audience sts.amazonaws.com. No keys."
-	cmd X <<'EOF'
-curl -s localhost:18085/creds | jq -c
 curl -s -X POST localhost:18085/put -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt","body":"written by s3-signed-1, signed by the gateway"}' | jq -c
 curl -s -X POST localhost:18085/list -d '{"prefix":"actor/aws-fed/s3-signed-1/"}' | jq -c
 curl -s -X POST localhost:18085/get -d '{"key":"actor/aws-fed/s3-signed-1/notes.txt"}' | jq -c
 EOF
 	run "s3-signed-1 writes under its own prefix" "$X" \
-		"still the placeholder key · the put, the listing, and the object: the gateway signed with credentials for s3-signed-1's own identity"
+		"the put, the listing, and the object: the gateway signed with credentials for s3-signed-1's own identity"
 	cmd X <<'EOF'
 ate create actor s3-signed-2 -a aws-fed --template s3-agent-signed
 ate create egress-policy s3-signed-2 -a aws-fed -f .state/egress-policy-signed.yaml
@@ -853,6 +829,44 @@ the snapshot holds no AWS credentials; the gateway's cache has them, per actor, 
 		"session=aws-fed.s3-signed-1 and aws-fed.s3-signed-2, user=actor/aws-fed/<name>: one exchange per actor, by the gateway
 from=: your public address (the cluster's egress) for these, the Lambda's for the broker's exchanges"
 	console "CloudTrail → Event history|Event name = AssumeRoleWithWebIdentity: the gateway's exchanges carry the same userIdentity (the actor's sub) as the broker's, from the cluster's address"
+fi
+
+# ================================================================================================ Step 10
+if want 10; then
+	step 10 "Optional, after step 9: what released AgentGateway can do without the patch. Stock v1.8.1 has no web identity, so this step gives it one hour of credentials for a test role, and it signs every actor's requests with that one shared session: AWS can't tell the actors apart. It shows whether stock AgentGateway's signing works with the SDK's payload hashes. It uses step 9's s3-signed-1, and the last command puts gateway federation back."
+	run "Stock AgentGateway in the egress gateway" "scripts/70-agentgateway.sh" \
+		"agentgateway:v1.8.1 on atenet-egress and atenet-router (Substrate v1.0.1 ships v1.7.0; reinstalling puts that back)"
+	run "A test role for the gateway" "scripts/71-shared-session-role.sh" \
+		"Successfully created/updated stack, then the role's ARN. It reaches only gateway-signed/ in the bucket." "≈1 min"
+	run "Give the gateway one hour of the role's credentials" "scripts/72-gateway-config.sh shared-session" \
+		"Configuration is valid! · configmap … configured · deployment \"atenet-egress\" successfully rolled out"
+	cmd X <<'EOF'
+yq '.binds[0].listeners[0].routes[0] | {"name": .name, "hostnames": .hostnames, "removes": .policies.requestHeaderModifier.remove, "signsWith": (.backends[0].policies.backendAuth.aws | del(.secretAccessKey, .sessionToken))}' .state/egress-config.shared-session.yaml
+EOF
+	run "The signing route" "$X" \
+		"a copy of the gateway's catch-all route, limited to the S3 hosts: it keeps substrateEgress (the actor's egress policy still applies)
+removes the SDK's signature headers · backendAuth.aws: the test role's ASIA… key, region, service s3"
+	cmd X <<'EOF'
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/notes.txt","body":"signed by stock AgentGateway"}' | jq -c
+curl -s -X POST localhost:18085/list -d '{"prefix":"gateway-signed/"}' | jq -c
+EOF
+	run "S3, with the SDK's default settings" "$X" \
+		"SignatureDoesNotMatch on the put: the SDK declares STREAMING-UNSIGNED-PAYLOAD-TRAILER, and stock AgentGateway signs the body's hash
+the list works: it declares the empty body's hash, which is what stock AgentGateway signs"
+	run "The same put, with the SDK declaring the body's hash" \
+		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/hashed.txt\",\"body\":\"signed by stock AgentGateway\",\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
+		"the put succeeds: the SDK declares the body's SHA-256, the same hash stock AgentGateway signs"
+	run "A 5 MiB put, over the gateway's 2 MiB buffer" \
+		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/big.bin\",\"size\":5242880,\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
+		"error 500: stock AgentGateway refuses a body over its 2 MiB buffer (the gateway log says: request body exceeds buffer limit of 2097152 bytes)"
+	run "The requests the gateway signed" "./walkthrough.sh logs signing 10" \
+		"one line per S3 request on the aws-s3-signing route, with its status and the actor it came from"
+	cmd X <<'EOF'
+AGW_IMAGE="$(tail -1 .state/agw-image.txt)" scripts/70-agentgateway.sh
+scripts/72-gateway-config.sh web-identity
+EOF
+	run "Back to gateway federation" "$X" \
+		"the patched image on atenet-egress and atenet-router · Configuration is valid! · deployment \"atenet-egress\" successfully rolled out"
 fi
 
 finish

@@ -41,6 +41,21 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 kind() { "${KIND}" "$@"; }
 k() { kubectl --context "${KUBE_CONTEXT}" "$@"; }
+
+# rollout DEPLOY: waits for an ate-system deployment's rollout, then for its old
+# pods to finish terminating. An old atenet-egress pod can take minutes to go
+# away on kind, and requests that reach it meanwhile fail with a closed
+# connection.
+rollout() {
+  local deploy=$1 sel
+  k -n ate-system rollout status "deploy/${deploy}" --timeout=360s
+  sel="$(k -n ate-system get deploy "${deploy}" -o json | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')"
+  for _ in $(seq 1 72); do
+    k -n ate-system get pods -l "${sel}" --no-headers 2>/dev/null | grep -q Terminating || return 0
+    sleep 5
+  done
+  die "old ${deploy} pods are still terminating after 6 minutes"
+}
 # scripts/env.sh mints ATE_TOKEN for the install's ate-client ServiceAccount, the
 # identity kubectl ate falls back to anyway; passing it stops the CLI's warning.
 # Creating or deleting the cluster removes it.

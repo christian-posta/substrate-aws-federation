@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates the role for the shared-session experiment (aws/shared-session-role.yaml,
-# walkthrough step 9). scripts/72-gateway-config.sh shared-session gives the egress
+# walkthrough step 10). scripts/72-gateway-config.sh shared-session gives the egress
 # gateway one hour of its credentials.
 source "$(dirname "$0")/lib.sh"
 
