@@ -84,19 +84,49 @@ AWS_CONTAINER_CREDENTIALS_FULL_URI=https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lamb
 AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
 ```
 
-The URL is the broker's Lambda function URL. AWS generates it, random part included, when `scripts/50-aws-federation.sh` deploys the federation stack: an `AWS::Lambda::Url` resource in `aws/federation.yaml.tmpl`, published as the stack output `BrokerUrl`. Two places use it, both filled in from that output:
+**Where the URL comes from.** It's the broker's public address. AWS makes it up when we deploy the broker, and we write it into two Substrate resources: the actor's template, so the SDK knows where to fetch credentials, and the actor's egress policy, so the gateway knows which requests get the JWT.
 
-- `scripts/60-deploy-actor.sh` reads `BrokerUrl` and writes it into the ActorTemplate in place of `__BROKER_URL__` (`manifests/actor-template.yaml.tmpl`).
-- Walkthrough step 2.3 writes its host into the actor's egress policy (`manifests/egress-policy.yaml.tmpl`), as the `https` rule that makes the gateway add the JWT.
-
-A new federation stack gets a new URL. `./walkthrough.sh status` flags a template that points at another broker, and `./walkthrough.sh up` recreates it; then run step 2 again for the egress policies. To see your URL:
-
-```bash
-aws cloudformation describe-stacks --stack-name substrate-aws-fed-federation \
-  --query "Stacks[0].Outputs[?OutputKey=='BrokerUrl'].OutputValue" --output text
+```
+AWS creates the broker      BrokerUrl = https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/
+        │
+        ├──► ActorTemplate env   AWS_CONTAINER_CREDENTIALS_FULL_URI = <that URL>   the SDK calls it
+        └──► EgressPolicy rule   https: hostnames: [<that host>]                  the gateway adds the JWT
 ```
 
-or `eval "$(scripts/env.sh)"; echo "$BROKER_URL"`.
+1. **AWS creates the address.** `scripts/50-aws-federation.sh` deploys the federation stack, which includes the broker as a Lambda function with a function URL (`AWS::Lambda::Url` in `aws/federation.yaml.tmpl`). AWS generates the URL, random part included, and the stack publishes it as the output `BrokerUrl`:
+
+   ```bash
+   $ aws cloudformation describe-stacks --stack-name substrate-aws-fed-federation \
+       --query "Stacks[0].Outputs[?OutputKey=='BrokerUrl'].OutputValue" --output text
+   https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/
+   ```
+
+2. **The ActorTemplate gets the full URL.** `scripts/60-deploy-actor.sh` reads `BrokerUrl` and fills it into `manifests/actor-template.yaml.tmpl`. Every actor created from the template starts with this environment:
+
+   ```yaml
+   env:
+   - name: AWS_CONTAINER_CREDENTIALS_FULL_URI
+     value: https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/
+   - name: AWS_CONTAINER_AUTHORIZATION_TOKEN
+     value: placeholder
+   ```
+
+3. **The EgressPolicy gets the host.** Walkthrough step 2.3 fills the host into `manifests/egress-policy.yaml.tmpl`. This rule makes the gateway terminate TLS for that host and replace `Authorization` with the actor's JWT:
+
+   ```yaml
+   rules:
+   - https:
+       hostnames: ["dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws"]
+       effects:
+         replaceHeaders:
+         - header: Authorization
+           prefix: ""
+           actorJwt:
+             audiences: ["sts.amazonaws.com"]
+             expirationSeconds: 900
+   ```
+
+The two must name the same host. If the template pointed at a host the policy doesn't name, the SDK's credential fetch would be refused at DNS, as any unlisted name is (walkthrough 5.2). A new federation stack gets a new URL: `./walkthrough.sh status` flags a template that points at another broker, `./walkthrough.sh up` recreates it, and step 2 recreates the egress policies. In your shell, `eval "$(scripts/env.sh)"` sets `$BROKER_URL` and `$BROKER_HOST`.
 
 This is the request boto3 sends, captured by running the actor image with the URL pointed at a local listener instead of the broker. `Host` is the listener's; the rest is as the SDK sends it:
 
