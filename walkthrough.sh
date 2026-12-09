@@ -777,11 +777,11 @@ curl -s -X POST localhost:18085/list -d '{"prefix":"gateway-signed/"}' | jq -c
 EOF
 	run "S3, with the SDK's default settings" "$X" \
 		"__P1_DEFAULT__"
-	run "The same put, with the SDK signing the payload's hash" \
-		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/hashed.txt\",\"body\":\"signed by stock AgentGateway\",\"payloadSigning\":true}' | jq -c" \
+	run "The same put, with the SDK declaring the body's hash" \
+		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/hashed.txt\",\"body\":\"signed by stock AgentGateway\",\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
 		"__P1_HASHED__"
 	run "A 5 MiB put, over the gateway's 2 MiB buffer" \
-		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/big.bin\",\"size\":5242880,\"payloadSigning\":true}' | jq -c" \
+		"curl -s -X POST localhost:18085/put -d '{\"key\":\"gateway-signed/big.bin\",\"size\":5242880,\"payloadSigning\":true,\"checksum\":\"when_required\"}' | jq -c" \
 		"__P1_BIG__"
 	run "The requests the gateway signed" "./walkthrough.sh logs signing 10" \
 		"one line per S3 request on the aws-s3-signing route, with its status and the actor it came from"

@@ -184,9 +184,160 @@ The broker is `broker/app.py`, an 86-line Python Lambda function behind a public
 
 ![Gateway federation flow: the SDK signs with placeholder keys; the gateway removes that signature, mints the actor's JWT, exchanges it at STS for one-hour credentials it caches per actor, and signs the request with them](docs/diagrams/gateway-federation-flow.svg)
 
-The egress gateway does the broker's job and the SDK's signing. The actor's template sets placeholder AWS keys, so its SDK signs with worthless keys and never fetches credentials. The actor's egress policy has an `https` rule for S3, so the gateway terminates TLS. A signing route in the gateway removes the SDK's signature. It mints the actor's JWT, trades it at STS `AssumeRoleWithWebIdentity` for that actor's credentials, caches them per actor, and signs the request with them. AWS sees the same per-actor sessions as with the broker.
+Gateway federation drops the broker. The egress gateway does both the broker's job and the SDK's signing, so the actor never holds AWS credentials. Two parties take part: the actor (the same Python and boto3 image, with placeholder keys) and Substrate's egress gateway, running AgentGateway with this POC's patch. AWS-side, it uses the issuer, OIDC provider, actor role, and bucket from broker federation unchanged. Walkthrough step 10 runs it.
 
-Stock AgentGateway can't do this, so the POC patches it in two ways: per-actor web identity credentials, and signing the payload hash the SDK declares so large uploads stream through. Presigned URLs stop working, because the client has no real secret. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in full: why, how, what we built, and what we proved.
+Two kinds of requests reach AWS now, and the actor sends only one of them:
+
+| Request | Sent by | When | `Authorization` |
+|---|---|---|---|
+| S3 calls: `PutObject`, `GetObject`, `ListObjectsV2`, … | the actor's SDK, then the gateway | every call | the SDK's signature with the placeholder key, which the gateway replaces with its own |
+| STS `AssumeRoleWithWebIdentity` | the egress gateway | the actor's first S3 call, then a minute before each one-hour session expires | none: the call is unsigned, and the actor's JWT goes in the request |
+
+1. **The SDK signs with placeholder keys.** The ActorTemplate sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` to placeholders. boto3 finds them first in its credential chain, so it never fetches credentials. It signs each S3 request as usual; the signature is worthless.
+2. **The connection goes through `atunnel` to the egress gateway,** as in broker federation. The gateway knows which actor is calling from the `worker-for-actor` certificate `atunnel` presents.
+3. **The actor's egress policy has an `https` rule for S3,** where broker federation has `tlsPassthrough`. So the gateway terminates TLS and can read and change the request. The request matches the gateway's signing route, `aws-s3-signing`.
+4. **The route removes the SDK's signature:** `Authorization`, `X-Amz-Date`, and `X-Amz-Security-Token`.
+5. **The gateway gets the actor's credentials.** If it has none cached for this actor, or they expire within a minute, it mints an actor JWT for it (`sub=actor/aws-fed/s3-signed-1`, `aud=sts.amazonaws.com`), the same kind of JWT it puts in the broker request in broker federation. It passes the JWT to STS `AssumeRoleWithWebIdentity` on the actor role, with session name `aws-fed.s3-signed-1`. STS checks it exactly as it does for the broker and returns one-hour credentials, which the gateway caches for that actor.
+6. **The gateway signs the request with them and sends it to S3.** S3 sees a request signed by the actor's own session, and the role's `${sub}` policy limits it to the actor's prefix.
+
+### What the actor has
+
+The `s3-agent-signed` ActorTemplate (walkthrough 9.5) has the same image as `s3-agent`, with three placeholder variables and no container credential variables:
+
+```yaml
+env:
+- name: AWS_ACCESS_KEY_ID
+  value: AKIAPLACEHOLDER00000
+- name: AWS_SECRET_ACCESS_KEY
+  value: placeholder-secret-access-key
+- name: AWS_SESSION_TOKEN
+  value: placeholder-session-token
+```
+
+Asked what credentials it holds, the running actor shows only that (walkthrough 9.7):
+
+```
+$ curl -s localhost:18085/creds | jq -c
+{"method":"env","accessKeyId":"AKIAPLACEHOLDER00000","expiration":null}
+```
+
+`method: env` means boto3 took the keys from the environment, the first stop in its credential chain. There's no URL to fetch credentials from and no JWT anywhere in the actor. Its egress policy (`manifests/egress-policy-signed.yaml.tmpl`) has one rule, with no effects:
+
+```yaml
+rules:
+- https:
+    hostnames:
+    - "*.s3.us-west-2.amazonaws.com"
+    - "s3.us-west-2.amazonaws.com"
+```
+
+`https` makes the gateway terminate TLS for S3, which is what sends the requests to the signing route. There's no STS rule: if the actor could reach STS through a signing route, it could ask for credentials of its own.
+
+### The request, before and after the gateway
+
+![An S3 request before and after the gateway's signing route: the SDK's Authorization, X-Amz-Date, and X-Amz-Security-Token are removed; the gateway gets the actor's credentials and signs again over the declared X-Amz-Content-SHA256; the body passes through unchanged](docs/diagrams/request-rewrite.png)
+
+This is the `PutObject` boto3 1.44 sends with the `s3-agent-signed` environment. It was captured by running the actor image against a local HTTPS listener standing in for S3; the `amz-sdk-*` and `User-Agent` headers are cut:
+
+```
+PUT /actor/aws-fed/s3-signed-1/notes.txt HTTP/1.1
+Host: substrate-aws-fed-federation-databucket-v6zeoyhjlv99.s3.us-west-2.amazonaws.com
+Expect: 100-continue
+Transfer-Encoding: chunked
+Content-Encoding: aws-chunked
+X-Amz-Trailer: x-amz-checksum-crc32
+X-Amz-Decoded-Content-Length: 45
+x-amz-sdk-checksum-algorithm: CRC32
+X-Amz-Date: 20261209T205856Z
+X-Amz-Security-Token: placeholder-session-token
+X-Amz-Content-SHA256: STREAMING-UNSIGNED-PAYLOAD-TRAILER
+Authorization: AWS4-HMAC-SHA256 Credential=AKIAPLACEHOLDER00000/20261209/us-west-2/s3/aws4_request, SignedHeaders=content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-sdk-checksum-algorithm;x-amz-security-token;x-amz-trailer, Signature=510ebe0ebd6208524422b43fed7b3a0f9ad2d9aa14a5e0ecb4f3421f398bcdaf
+```
+
+And this is the same request as the patched gateway sends it on. It was captured with the patched AgentGateway image running locally between the actor image and the listener, with the same signing route but explicit example credentials (`ASIAEXAMPLEGATEWAY01`) in place of web identity, since that needs Substrate. In the cluster, the key is the actor's own session:
+
+```
+PUT /actor/aws-fed/s3-signed-1/notes.txt HTTP/1.1
+host: substrate-aws-fed-federation-databucket-v6zeoyhjlv99.s3.us-west-2.amazonaws.com
+expect: 100-continue
+transfer-encoding: chunked
+content-encoding: aws-chunked
+x-amz-trailer: x-amz-checksum-crc32
+x-amz-decoded-content-length: 45
+x-amz-sdk-checksum-algorithm: CRC32
+x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER
+x-amz-date: 20261209T210032Z
+authorization: AWS4-HMAC-SHA256 Credential=ASIAEXAMPLEGATEWAY01/20261209/us-west-2/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-sdk-checksum-algorithm;x-amz-security-token;x-amz-trailer, Signature=3d97223238bd85b057c4c227725ea2e59bf97060f73f98d7b11b7265936cf2e6
+x-amz-security-token: example-session-token
+
+57
+2d
+written by s3-signed-1, signed by the gateway
+0
+x-amz-checksum-crc32:xqPw/w==
+```
+
+What changed:
+
+- **Replaced:** `authorization`, `x-amz-date`, and `x-amz-security-token`. The gateway's signature uses its own key, time, and session token.
+- **Kept and signed as is:** `x-amz-content-sha256`. boto3 uploads over HTTPS as `aws-chunked` with a CRC32 checksum at the end, and declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: the body isn't part of the signature, and S3 checks the trailer checksum instead. The gateway signs that declared value, so the body can stream through without being read.
+- **Unchanged:** the body. `2d` is the 45-byte chunk, `0` ends the chunks, and the checksum follows. (`57` is the outer HTTP chunk the gateway wraps it in.) The gateway signs fewer headers than the SDK did (no `content-encoding`), and S3 accepts that (walkthrough 10.5).
+
+What the SDK declares in `x-amz-content-sha256` depends on the request and its settings. All four were captured from boto3 1.44, using the actor's `payloadSigning` and `checksum` options (walkthrough, "Running the commands yourself"):
+
+| Request | `x-amz-content-sha256` |
+|---|---|
+| `PutObject`, defaults (also with `payloadSigning` alone) | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` |
+| `PutObject` with `checksum: when_required` | `UNSIGNED-PAYLOAD` |
+| `PutObject` with `payloadSigning` and `checksum: when_required` | the body's hex SHA-256 |
+| `GetObject`, `ListObjectsV2` | the empty body's hex SHA-256 (`e3b0c442…`) |
+
+The patched gateway signs whichever of these the request carries. It refuses only chunk-signed uploads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and similar), which chain a signature per chunk from the client's secret key. boto3 doesn't send those over HTTPS.
+
+### The signing route
+
+The egress gateway's configuration is a static AgentGateway file in ConfigMap `atenet-egress-agentgateway-config`. Substrate's chart doesn't expose routes or backend auth, so `scripts/72-gateway-config.sh web-identity` adds the route (walkthrough 10.3). It's a copy of the HTTPS listener's catch-all route, placed ahead of it and limited to the S3 hosts:
+
+```yaml
+name: aws-s3-signing
+hostnames: ["*.s3.us-west-2.amazonaws.com", "s3.us-west-2.amazonaws.com"]
+policies:
+  substrateEgress: { ... }              # kept from the catch-all route
+  requestHeaderModifier:
+    remove: [authorization, x-amz-date, x-amz-security-token]
+backends:
+- dynamic: {}                           # the catch-all's backend
+  policies:
+    backendTLS: { ... }                 # kept from the catch-all route
+    backendAuth:
+      aws:
+        region: us-west-2
+        serviceName: s3
+        substrateWebIdentity:
+          roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
+          audiences: [sts.amazonaws.com]
+```
+
+- **`substrateEgress`** is what the catch-all route already runs for every actor connection: it identifies the actor, checks its egress policy, and applies its effects. Keeping it means the signing route can't be used to reach S3 by an actor whose egress policy doesn't allow it.
+- **`requestHeaderModifier`** removes the SDK's signature headers before the gateway signs.
+- **`backendAuth.aws.substrateWebIdentity`** is new in the patch. It names the role and the audience; there are no keys in the configuration. One role serves every actor, because the JWT's `sub` names the session and, through `${sub}`, the prefix.
+
+The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. A supported way to configure this is phase 3 of [the plan](docs/gateway-federation-plan.md).
+
+### What the patch adds to AgentGateway
+
+Stock AgentGateway (v1.8.1, and `main`) already signs with SigV4 through `backendAuth: aws`, but only with the gateway's own AWS credentials, and it can't tell which actor a request is for. The patch (`patches/`, one commit on `main`) makes two changes:
+
+- **Per-actor web identity.** `substrateEgress` attaches a JWT minter for the request's actor to the request. It uses the same ate-api-server connection and JWT cache `substrateEgress` already uses for `replaceHeaders`, and only the egress gateway may mint actor JWTs. `substrateWebIdentity` mints a 15-minute JWT, calls `AssumeRoleWithWebIdentity`, and caches the credentials per actor and role. Because that call is unsigned, the gateway needs no AWS identity of its own.
+- **Sign the declared payload hash.** Stock AgentGateway buffers the whole body, up to 2 MiB by default, and signs its SHA-256, even when the request declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` or `UNSIGNED-PAYLOAD`. The patch signs the declared value and streams the body, so boto3's default uploads and large or multipart uploads work.
+
+[docs/gateway-federation.md](docs/gateway-federation.md) has the details, what we proved, and how it compares with broker federation.
+
+### What it doesn't solve
+
+- **Presigned URLs don't work.** The SDK computes them locally with the secret key, which is a placeholder (walkthrough 10.8).
+- **It needs a patched AgentGateway** and a hand-edited gateway configuration.
+- **The gateway now decides which actor's credentials sign each request.** That's the same trust Substrate already places in it to mint actor JWTs. In exchange, the actor holds nothing worth copying, its snapshots hold no AWS credentials, and the gateway logs every S3 request with the actor that made it (walkthrough 10.11).
 
 ## Run it
 

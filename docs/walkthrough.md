@@ -66,7 +66,7 @@ The actor's API, on each proxy port:
 | `POST /multipart` | a multipart upload: `parts` parts (default 2) of `partSize` bytes (default 5 MiB) |
 | `POST /presign` | presigns a `GetObject` URL for `key` with the SDK's credentials, then fetches it |
 
-The S3 routes take two optional fields that change how the SDK signs: `payloadSigning` (`true`: sign the body's SHA-256 instead of `UNSIGNED-PAYLOAD`) and `checksum` (`when_supported`, the SDK's default, or `when_required`).
+The S3 routes take two optional fields that change what the SDK declares in `x-amz-content-sha256`: `payloadSigning` (`true`: sign the body's SHA-256) and `checksum` (`when_supported`, the SDK's default, or `when_required`). With the default checksum, boto3 uploads as `aws-chunked` with a CRC32 trailer and declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, even with `payloadSigning`. `checksum: when_required` alone gives `UNSIGNED-PAYLOAD`, and both together give the body's SHA-256. The README has a table.
 
 ## Before you start
 
@@ -774,26 +774,26 @@ curl -s -X POST localhost:18085/list -d '{"prefix":"gateway-signed/"}' | jq -c
 
 Output: pending; this run needs an AWS session for 9.2 and 9.3.
 
-Look for: whether stock AgentGateway's signature matches what S3 expects. Over HTTPS, boto3 declares `UNSIGNED-PAYLOAD` in `x-amz-content-sha256` by default. Stock AgentGateway buffers the body and signs its hash, while the request still carries the client's declared value.
+Look for: whether stock AgentGateway's signature matches what S3 expects. boto3's default upload declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` in `x-amz-content-sha256`. Stock AgentGateway buffers the body and signs its hash, while the request still carries the client's declared value, so the put should fail with `SignatureDoesNotMatch`. The list declares the empty body's SHA-256, which is what stock AgentGateway signs, so it may succeed.
 
-### 9.9 The same put, with the SDK signing the payload's hash
+### 9.9 The same put, with the SDK declaring the body's hash
 
 **[laptop]**
 
 ```bash
-curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/hashed.txt","body":"signed by stock AgentGateway","payloadSigning":true}' | jq -c
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/hashed.txt","body":"signed by stock AgentGateway","payloadSigning":true,"checksum":"when_required"}' | jq -c
 ```
 
 Output: pending.
 
-Look for: with `payloadSigning`, the SDK declares the body's SHA-256, which is the same hash AgentGateway signs.
+Look for: with `payloadSigning` and `checksum: when_required`, the SDK declares the body's SHA-256, which is the same hash stock AgentGateway signs. `payloadSigning` alone isn't enough: with the default checksum, boto3 still uploads with a streaming trailer.
 
 ### 9.10 A 5 MiB put, over the gateway's 2 MiB buffer
 
 **[laptop]**
 
 ```bash
-curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/big.bin","size":5242880,"payloadSigning":true}' | jq -c
+curl -s -X POST localhost:18085/put -d '{"key":"gateway-signed/big.bin","size":5242880,"payloadSigning":true,"checksum":"when_required"}' | jq -c
 ```
 
 Output: pending.

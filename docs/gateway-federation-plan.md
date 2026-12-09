@@ -26,7 +26,7 @@ The README presents broker federation as the working approach. Its walkthrough (
 
 The question: can stock AgentGateway sign S3 requests from an actor that holds only placeholders? Stock `backendAuth: aws` gets one hour of explicit credentials for a test role (`scripts/71-shared-session-role.sh`, `scripts/72-gateway-config.sh shared-session`), shared by every actor. No code changes, and no per-actor identity at AWS.
 
-Walkthrough step 9 tests a put and list with the SDK's defaults (9.8), with payload signing (9.9), and a 5 MiB put (9.10). Expected: the defaults fail with `SignatureDoesNotMatch`, because the SDK declares `UNSIGNED-PAYLOAD` while AgentGateway signs the body's hash. Payload signing works. The 5 MiB put is refused by the 2 MiB buffer. That's the evidence for change 2.
+Walkthrough step 9 tests a put and list with the SDK's defaults (9.8), with payload signing (9.9), and a 5 MiB put (9.10). Expected: the default put fails with `SignatureDoesNotMatch`, because the SDK declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` while AgentGateway signs the body's hash. The list may work: it declares the empty body's hash. With `payloadSigning` and `checksum: when_required`, the SDK declares the body's hash, so the put works. The 5 MiB put is refused by the 2 MiB buffer. That's the evidence for change 2.
 
 **Exit:** step 9's outputs recorded, and change 2 confirmed or dropped.
 

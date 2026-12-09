@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 520" width="1020" height="520" role="img" aria-label="An S3 PutObject before and after the egress gateway's signing route. The actor's SDK sends it signed with the placeholder key AKIAPLACEHOLDER00000. The route's substrateEgress policy identifies the actor and checks its egress policy, requestHeaderModifier removes Authorization, X-Amz-Date, and X-Amz-Security-Token, backendAuth.aws gets the actor's credentials from its cache or from AssumeRoleWithWebIdentity, and the gateway signs the request again over the payload hash the SDK declared. S3 receives the same request with a new Authorization (an ASIA key), X-Amz-Date, and X-Amz-Security-Token, the same X-Amz-Content-SHA256, and the same aws-chunked body.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
+.n{font-size:12px}.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}
+.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#8c959f}.gw{fill:#ffffff;stroke:#1f2328;stroke-width:1.5}.sep{stroke:#d0d7de}
+.ln{stroke:#1f2328;stroke-width:1.5;fill:none}.ah{fill:#1f2328}
+.rm{fill:#cf222e}.add{fill:#0969da}.rmk{fill:#cf222e}.addk{fill:#0969da}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.bg{fill:#0d1117}.box{fill:#161b22;stroke:#656c76}.gw{fill:#0d1117;stroke:#e6edf3}.sep{stroke:#30363d}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}.rm,.rmk{fill:#ff7b72}.add,.addk{fill:#4493f8}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+</defs>
+<rect class="bg" width="1020" height="520"/>
+<text x="20" y="28" class="t">An S3 request before and after the egress gateway's signing route</text>
+
+<!-- left: as the SDK sends it -->
+<rect class="box" x="20" y="48" width="340" height="384" rx="6"/>
+<text x="34" y="72" class="b">As the actor's SDK sends it</text>
+<text x="34" y="90" class="n mu">signed with the placeholder keys</text>
+<text x="34" y="118" class="m">PUT /actor/aws-fed/s3-signed-1/notes.txt</text>
+<text x="34" y="135" class="m">Host: &lt;bucket&gt;.s3.us-west-2.amazonaws.com</text>
+<text x="34" y="152" class="m">Content-Encoding: aws-chunked</text>
+<text x="34" y="169" class="m">X-Amz-Trailer: x-amz-checksum-crc32</text>
+<text x="34" y="186" class="m">X-Amz-Decoded-Content-Length: 45</text>
+<text x="34" y="203" class="m">X-Amz-Content-SHA256:</text>
+<text x="48" y="220" class="m">STREAMING-UNSIGNED-PAYLOAD-TRAILER</text>
+<text x="34" y="244" class="m rm">X-Amz-Date: 20261209T210032Z</text>
+<text x="34" y="261" class="m rm">X-Amz-Security-Token: placeholder-session-token</text>
+<text x="34" y="278" class="m rm">Authorization: AWS4-HMAC-SHA256</text>
+<text x="48" y="295" class="m rm">Credential=AKIAPLACEHOLDER00000/…</text>
+<text x="48" y="312" class="m rm">Signature=… (worthless)</text>
+<text x="34" y="340" class="n mu">body, aws-chunked:</text>
+<text x="34" y="358" class="m">2d</text>
+<text x="34" y="375" class="m">written by s3-signed-1, signed by the gateway</text>
+<text x="34" y="392" class="m">0</text>
+<text x="34" y="409" class="m">x-amz-checksum-crc32:xqPw/w==</text>
+
+<!-- middle: the gateway -->
+<rect class="gw" x="390" y="48" width="240" height="384" rx="6"/>
+<text x="404" y="72" class="b">egress gateway</text>
+<text x="404" y="90" class="m mu">route aws-s3-signing</text>
+<text x="404" y="120" class="b n">1  <tspan class="m">substrateEgress</tspan></text>
+<text x="404" y="138" class="n">which actor is this? (atunnel's</text>
+<text x="404" y="154" class="n">worker-for-actor cert) Does its</text>
+<text x="404" y="170" class="n">egress policy allow S3?</text>
+<line class="sep" x1="404" y1="184" x2="616" y2="184"/>
+<text x="404" y="204" class="b n">2  <tspan class="m">requestHeaderModifier</tspan></text>
+<text x="404" y="222" class="n rmk">removes the SDK's Authorization,</text>
+<text x="404" y="238" class="n rmk">X-Amz-Date, X-Amz-Security-Token</text>
+<line class="sep" x1="404" y1="252" x2="616" y2="252"/>
+<text x="404" y="272" class="b n">3  <tspan class="m">backendAuth.aws</tspan></text>
+<text x="404" y="290" class="n">the actor's credentials, from the</text>
+<text x="404" y="306" class="n">cache, or: mint its JWT, then STS</text>
+<text x="404" y="322" class="n">AssumeRoleWithWebIdentity</text>
+<line class="sep" x1="404" y1="336" x2="616" y2="336"/>
+<text x="404" y="356" class="b n">4  SigV4</text>
+<text x="404" y="374" class="n addk">signs again, over the declared</text>
+<text x="404" y="390" class="n addk">X-Amz-Content-SHA256</text>
+<text x="404" y="410" class="n">the body streams through as is</text>
+
+<line class="ln" x1="360" y1="240" x2="388" y2="240" marker-end="url(#a)"/>
+<line class="ln" x1="630" y1="240" x2="658" y2="240" marker-end="url(#a)"/>
+
+<!-- right: as S3 receives it -->
+<rect class="box" x="660" y="48" width="340" height="384" rx="6"/>
+<text x="674" y="72" class="b">As S3 receives it</text>
+<text x="674" y="90" class="n mu">signed with the actor's own credentials</text>
+<text x="674" y="118" class="m">PUT /actor/aws-fed/s3-signed-1/notes.txt</text>
+<text x="674" y="135" class="m">Host: &lt;bucket&gt;.s3.us-west-2.amazonaws.com</text>
+<text x="674" y="152" class="m">Content-Encoding: aws-chunked</text>
+<text x="674" y="169" class="m">X-Amz-Trailer: x-amz-checksum-crc32</text>
+<text x="674" y="186" class="m">X-Amz-Decoded-Content-Length: 45</text>
+<text x="674" y="203" class="m">X-Amz-Content-SHA256:</text>
+<text x="688" y="220" class="m">STREAMING-UNSIGNED-PAYLOAD-TRAILER</text>
+<text x="674" y="244" class="m add">X-Amz-Date: 20261209T210032Z</text>
+<text x="674" y="261" class="m add">X-Amz-Security-Token: &lt;the actor's session&gt;</text>
+<text x="674" y="278" class="m add">Authorization: AWS4-HMAC-SHA256</text>
+<text x="688" y="295" class="m add">Credential=ASIA…/20261209/us-west-2/s3/…</text>
+<text x="688" y="312" class="m add">Signature=3d972232…</text>
+<text x="674" y="340" class="n mu">body, unchanged:</text>
+<text x="674" y="358" class="m">2d</text>
+<text x="674" y="375" class="m">written by s3-signed-1, signed by the gateway</text>
+<text x="674" y="392" class="m">0</text>
+<text x="674" y="409" class="m">x-amz-checksum-crc32:xqPw/w==</text>
+
+<!-- legend -->
+<rect x="20" y="452" width="12" height="12" class="rm"/>
+<text x="40" y="463" class="n">removed by the gateway</text>
+<rect x="200" y="452" width="12" height="12" class="add"/>
+<text x="220" y="463" class="n">added by the gateway</text>
+<text x="370" y="463" class="n">black: passed through; X-Amz-Content-SHA256 is passed through and signed as is</text>
+<text x="20" y="490" class="n mu">Captured locally: the left from boto3 1.44 with the s3-agent-signed environment, the right from the patched AgentGateway with this route and</text>
+<text x="20" y="507" class="n mu">example credentials. In the cluster, the Credential is the actor's own session from AssumeRoleWithWebIdentity.</text>
+</svg>

@@ -50,9 +50,10 @@ def creds(query):
 
 
 def s3(body):
-    """An S3 client. Two optional request fields change how the SDK signs:
-    payloadSigning (true: sign the body's SHA-256 instead of UNSIGNED-PAYLOAD)
-    and checksum (when_supported, the SDK's default, or when_required)."""
+    """An S3 client. Two optional request fields change what the SDK declares
+    in x-amz-content-sha256: payloadSigning (true: sign the body's SHA-256) and
+    checksum (when_supported, the SDK's default, or when_required). With the
+    default checksum, uploads stream with a trailer whatever payloadSigning says."""
     if "payloadSigning" not in body and "checksum" not in body:
         return session().client("s3")
     config = Config(

@@ -134,8 +134,8 @@ Substrate is the identity provider here, and AWS trusts its issuer. The two appr
   AWS recomputes the signature with its copy of the secret. Every request has a different signature, so no fixed header can stand in for one. That's why the egress gateway can't simply add a credential the way it adds a bearer token. Either the actor's SDK signs with real credentials (broker federation), or the gateway removes the SDK's signature and signs again (gateway federation). A real capture is in the README's [container credential provider](../README.md#the-container-credential-provider) section.
 - **`X-Amz-Content-SHA256`.** S3 requires it on every request. It holds one of:
   - the hex SHA-256 of the body, so the body is signed;
-  - `UNSIGNED-PAYLOAD`, so the body isn't signed. boto3 sends this by default over HTTPS, where TLS already protects the body;
-  - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, for an unsigned body sent in chunks, with a checksum at the end;
+  - `UNSIGNED-PAYLOAD`, so the body isn't signed; TLS already protects it;
+  - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, for an unsigned body sent in chunks (`aws-chunked`), with a checksum at the end. boto3 uses this for uploads over HTTPS by default, and signs the empty body's hash on reads (table in the README's [gateway federation](../README.md#the-request-before-and-after-the-gateway) section);
   - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and similar, where every chunk carries its own signature chained from the signing key.
 
   The signature covers this header, so the signer has to sign the value the request actually carries. Gateway federation's second AgentGateway change is about exactly this. It signs the declared value and refuses the chunk-signed forms, since those need the client's key for every chunk.
