@@ -84,7 +84,7 @@ Substrate is the identity provider here, and AWS trusts its issuer. The two appr
   Both approaches name the session `<atespace>.<actor>`, so an `AccessDenied` says which actor was refused (walkthrough 3.3, 9.9).
 - **`AssumeRoleWithWebIdentity`.** The STS call at the center of this POC. It trades a JWT for temporary credentials for a role. It doesn't touch S3 or any other service: it's how you get credentials, and the credentials are what call S3, within the role's permissions.
 
-  The request carries the role ARN, a session name, the JWT, and optionally a duration (900 seconds up to the role's `MaxSessionDuration`). The same call from the AWS CLI:
+  The request carries the role ARN, a session name, the JWT, and optionally a duration (900 seconds up to the role's `MaxSessionDuration`). The caller always names the role: STS doesn't choose one from the JWT, and the OIDC provider holds no mapping from tokens to roles. The trust policy only decides whether this JWT may assume the role that was named. So whoever makes the call keeps the role's ARN in its configuration: the broker's `ROLE_ARN`, the egress gateway's `roleArn`, or `AWS_ROLE_ARN` in an EKS pod. Naming a role grants nothing; with a JWT the trust policy doesn't allow, STS answers `AccessDenied`. The same call from the AWS CLI:
 
   ```bash
   aws sts assume-role-with-web-identity \

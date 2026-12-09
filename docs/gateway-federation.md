@@ -154,7 +154,7 @@ backends:
 
 - **`substrateEgress`** is what the catch-all route already runs for every actor connection: it identifies the actor, checks its egress policy, and applies its effects. Keeping it means the signing route can't be used to reach S3 by an actor whose egress policy doesn't allow it.
 - **`requestHeaderModifier`** removes the SDK's signature headers before the gateway signs.
-- **`backendAuth.aws.substrateWebIdentity`** is new in the patch. It names the role and the audience; there are no keys in the configuration. One role serves every actor, because the JWT's `sub` names the session and, through `${sub}`, the prefix.
+- **`backendAuth.aws.substrateWebIdentity`** is new in the patch. It names the role and the audience; there are no keys in the configuration. `roleArn` is the IAM role to assume, not the actor's identity. `AssumeRoleWithWebIdentity` requires the caller to name a role, and AWS's OIDC federation has no mapping from a JWT to a role: the role's trust policy only decides whether this JWT may assume it. The broker names the same role in its `ROLE_ARN` variable. One role serves every actor, because the JWT's `sub` names the session and, through `${sub}`, the prefix. A different role per actor would need a mapping on the Substrate side, which is the per-actor policy in phase 3 of [the plan](gateway-federation-plan.md).
 
 The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. A supported way to configure this is phase 3 of [the plan](gateway-federation-plan.md).
 
