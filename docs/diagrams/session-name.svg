@@ -20,7 +20,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}.box{fill:
 <!-- gateway -->
 <rect class="gw" x="250" y="48" width="520" height="104" rx="6"/>
 <text x="268" y="70" class="b">egress gateway (AgentGateway with the POC's patch)</text>
-<text x="268" y="92" class="n">roleArn: from the route's <tspan class="m">substrateWebIdentity</tspan> configuration</text>
+<text x="268" y="92" class="n">roleArn: from the route's <tspan class="m">webIdentity</tspan> configuration</text>
 <text x="268" y="112" class="n c">session name: <tspan class="m">&lt;atespace&gt;.&lt;name&gt;</tspan> of the actor on this connection,</text>
 <text x="268" y="130" class="n c">or the route's <tspan class="m">sessionName</tspan>: a fixed name, or CEL over the JWT's claims</text>
 

@@ -1,0 +1,751 @@
+From 74acc2a214490267cfe5e65b30f7d49ffa7952cc Mon Sep 17 00:00:00 2001
+From: Christian Posta <christian.posta@gmail.com>
+Date: Thu, 10 Dec 2026 13:40:27 -0700
+Subject: [PATCH] aws: generalize substrateWebIdentity to webIdentity with a
+ token source
+
+webIdentity exchanges a JWT at STS AssumeRoleWithWebIdentity. token picks
+where the JWT comes from: request uses the caller's JWT validated by the
+route's JWT policy, and substrate mints the actor's JWT as before.
+
+Without sessionName, a request token names the session after its sub, and
+a Substrate token after <atespace>.<name>. Credentials are cached per
+distinct request token, or per actor for Substrate tokens. A web identity
+sessionName expression now registers with the CEL context builder.
+
+Signed-off-by: Christian Posta <christian.posta@gmail.com>
+---
+ crates/agentgateway/src/http/auth/aws.rs   | 480 +++++++++++++--------
+ crates/agentgateway/src/http/auth/tests.rs |  17 +
+ 2 files changed, 323 insertions(+), 174 deletions(-)
+
+diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
+index 95f49a6584..990bc2e596 100644
+--- a/crates/agentgateway/src/http/auth/aws.rs
++++ b/crates/agentgateway/src/http/auth/aws.rs
+@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
+ 
+ use super::BackendAuthError;
+ use crate::http::expiring_cache::ExpiringCache;
+-use crate::http::substrate::{ActorIdentity, ActorJwtMinter};
++use crate::http::substrate::ActorJwtMinter;
+ use crate::llm::bedrock::AwsRegion;
+ use crate::util::ErrorContext;
+ use crate::*;
+@@ -45,21 +45,20 @@ pub enum AwsAuth {
+ 		#[serde(skip_serializing_if = "Option::is_none")]
+ 		service_name: Option<String>,
+ 	},
+-	/// Sign with credentials for the Substrate actor that sent the request. The
+-	/// route's substrateEgress policy mints the actor's JWT, and the gateway
+-	/// exchanges it at STS AssumeRoleWithWebIdentity, so it needs no AWS
+-	/// credentials of its own. Credentials are cached per actor until shortly
+-	/// before they expire.
++	/// Sign with credentials from STS AssumeRoleWithWebIdentity, exchanging a JWT
++	/// from `webIdentity.token`, so the gateway needs no AWS credentials of its
++	/// own. Credentials are cached per token subject until shortly before they
++	/// expire.
+ 	#[serde(rename_all = "camelCase")]
+-	SubstrateWebIdentity {
+-		substrate_web_identity: AwsSubstrateWebIdentity,
++	WebIdentity {
++		web_identity: AwsWebIdentity,
+ 		/// AWS SigV4 signing service name (for example, "s3").
+ 		#[serde(skip_serializing_if = "Option::is_none")]
+ 		service_name: Option<String>,
+ 		/// AWS SigV4 signing region, also used for STS.
+ 		#[serde(default, skip_serializing_if = "Option::is_none")]
+ 		region: Option<String>,
+-		/// Cached web identity credentials, one entry per actor.
++		/// Cached web identity credentials, one entry per token subject.
+ 		#[serde(skip)]
+ 		#[cfg_attr(feature = "schema", schemars(skip))]
+ 		web_identity_cache: AwsAssumeRoleCache,
+@@ -90,22 +89,37 @@ pub enum AwsAuth {
+ }
+ 
+ #[apply(schema!)]
+-pub struct AwsSubstrateWebIdentity {
++pub struct AwsWebIdentity {
+ 	/// AWS IAM role ARN to assume. Its trust policy names the IAM OIDC provider
+-	/// for Substrate's actor JWT issuer.
++	/// for the token's issuer.
+ 	pub role_arn: String,
+-	/// Audiences of the actor JWT: the OIDC provider's client IDs.
+-	#[serde(default = "default_web_identity_audiences")]
+-	pub audiences: Vec<String>,
++	/// The JWT to exchange.
++	pub token: AwsWebIdentityToken,
+ 	/// Session name (RoleSessionName). Either a static string or
+ 	/// `{expression: ...}` with a CEL expression evaluated against each request,
+-	/// where `jwt` holds the claims of the actor JWT the gateway exchanges, for
+-	/// example `jwt.sub.replace("/", ".")`. Max 64 chars, matching `[\w+=,.@-]`.
+-	/// If unset, the session is named `<atespace>.<name>` after the actor.
++	/// where `jwt` holds the claims of the token being exchanged, for example
++	/// `jwt.sub.replace("/", ".")`. Max 64 chars, matching `[\w+=,.@-]`. If
++	/// unset, `request` names the session after the token's `sub`, and
++	/// `substrate` names it `<atespace>.<name>` after the actor.
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub session_name: Option<AwsSessionName>,
+ }
+ 
++/// Where the JWT that `webIdentity` exchanges comes from.
++#[apply(schema!)]
++pub enum AwsWebIdentityToken {
++	/// The caller's JWT, as validated by the route's JWT authentication policy.
++	/// Each distinct token is exchanged once.
++	Request {},
++	/// A JWT for the Substrate actor that sent the request, minted by the
++	/// route's substrateEgress policy. Credentials are cached per actor.
++	Substrate {
++		/// Audiences of the actor JWT: the OIDC provider's client IDs.
++		#[serde(default = "default_web_identity_audiences")]
++		audiences: Vec<String>,
++	},
++}
++
+ fn default_web_identity_audiences() -> Vec<String> {
+ 	vec!["sts.amazonaws.com".to_owned()]
+ }
+@@ -575,21 +589,21 @@ impl AwsAuth {
+ 	fn service_name(&self) -> Option<&str> {
+ 		match self {
+ 			AwsAuth::ExplicitConfig { service_name, .. }
+-			| AwsAuth::SubstrateWebIdentity { service_name, .. }
++			| AwsAuth::WebIdentity { service_name, .. }
+ 			| AwsAuth::Implicit { service_name, .. } => service_name.as_deref(),
+ 		}
+ 	}
+ 
+ 	fn assume_role(&self) -> Option<&AwsAssumeRole> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::WebIdentity { .. } => None,
+ 			AwsAuth::Implicit { assume_role, .. } => assume_role.as_ref(),
+ 		}
+ 	}
+ 
+ 	fn assume_role_cache(&self) -> Option<&AwsAssumeRoleCache> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::WebIdentity { .. } => None,
+ 			AwsAuth::Implicit {
+ 				assume_role_cache, ..
+ 			} => Some(assume_role_cache),
+@@ -599,20 +613,32 @@ impl AwsAuth {
+ 	/// CEL expressions this auth config evaluates per request (dynamic session
+ 	/// tags and session name), for registration with the CEL context builder.
+ 	pub fn cel_expressions(&self) -> impl Iterator<Item = &cel::Expression> {
+-		self.assume_role().into_iter().flat_map(|assume_role| {
+-			assume_role.tags.expressions().chain(
+-				assume_role
+-					.session_name
+-					.as_ref()
++		let web_identity_session_name = match self {
++			AwsAuth::WebIdentity { web_identity, .. } => web_identity.session_name.as_ref(),
++			_ => None,
++		};
++		self
++			.assume_role()
++			.into_iter()
++			.flat_map(|assume_role| {
++				assume_role.tags.expressions().chain(
++					assume_role
++						.session_name
++						.as_ref()
++						.and_then(|name| name.expression())
++						.map(|e| e.as_ref()),
++				)
++			})
++			.chain(
++				web_identity_session_name
+ 					.and_then(|name| name.expression())
+ 					.map(|e| e.as_ref()),
+ 			)
+-		})
+ 	}
+ 
+ 	fn source_credentials_cache(&self) -> Option<&AwsCredentialsCache> {
+ 		match self {
+-			AwsAuth::ExplicitConfig { .. } | AwsAuth::SubstrateWebIdentity { .. } => None,
++			AwsAuth::ExplicitConfig { .. } | AwsAuth::WebIdentity { .. } => None,
+ 			AwsAuth::Implicit {
+ 				source_credentials_cache,
+ 				..
+@@ -652,28 +678,22 @@ pub(super) async fn sign_request(
+ 		),
+ 		_ => None,
+ 	};
+-	let minter = req.extensions().get::<ActorJwtMinter>().cloned();
+-	let resolved_session_name = match aws_auth {
+-		AwsAuth::SubstrateWebIdentity {
+-			substrate_web_identity,
+-			..
+-		} => match &minter {
+-			Some(minter) => {
+-				let jwt = Box::pin(web_identity_session_jwt(substrate_web_identity, minter))
+-					.await
+-					.map_err(BackendAuthError::local)?;
+-				Some(
+-					resolve_web_identity_session_name(substrate_web_identity, minter.identity(), jwt, req)
+-						.map_err(BackendAuthError::local)?,
+-				)
+-			},
+-			None => None,
++	let (web_identity_token, resolved_session_name) = match aws_auth {
++		AwsAuth::WebIdentity { web_identity, .. } => {
++			let source = web_identity_source(web_identity, req).map_err(BackendAuthError::local)?;
++			let token = Box::pin(source.token())
++				.await
++				.map_err(BackendAuthError::local)?;
++			let session_name = resolve_web_identity_session_name(web_identity, &token, req)
++				.map_err(BackendAuthError::local)?;
++			(Some(token), Some(session_name))
+ 		},
+ 		_ => match aws_auth.assume_role().and_then(|a| a.session_name.as_ref()) {
+-			Some(name @ AwsSessionName::Dynamic { .. }) => {
+-				Some(name.resolve(req).map_err(BackendAuthError::local)?)
+-			},
+-			_ => None,
++			Some(name @ AwsSessionName::Dynamic { .. }) => (
++				None,
++				Some(name.resolve(req).map_err(BackendAuthError::local)?),
++			),
++			_ => (None, None),
+ 		},
+ 	};
+ 	// A client that already declared its payload hash (S3 clients always do)
+@@ -705,7 +725,7 @@ pub(super) async fn sign_request(
+ 			region: Some(region),
+ 			..
+ 		}
+-		| AwsAuth::SubstrateWebIdentity {
++		| AwsAuth::WebIdentity {
+ 			region: Some(region),
+ 			..
+ 		}
+@@ -714,7 +734,7 @@ pub(super) async fn sign_request(
+ 			..
+ 		} => region.as_str(),
+ 		AwsAuth::ExplicitConfig { region: None, .. }
+-		| AwsAuth::SubstrateWebIdentity { region: None, .. }
++		| AwsAuth::WebIdentity { region: None, .. }
+ 		| AwsAuth::Implicit { region: None, .. } => {
+ 			// Try to get region from request extensions first, then fall back to AWS config
+ 			if let Some(aws_region) = req.extensions().get::<AwsRegion>() {
+@@ -740,7 +760,7 @@ pub(super) async fn sign_request(
+ 			region,
+ 			resolved_tags,
+ 			resolved_session_name,
+-			minter,
++			web_identity_token,
+ 		)),
+ 	)
+ 	.await
+@@ -836,26 +856,23 @@ async fn load_credentials(
+ 	signing_region: &str,
+ 	resolved_tags: Option<Arc<[(String, String)]>>,
+ 	resolved_session_name: Option<String>,
+-	minter: Option<ActorJwtMinter>,
++	web_identity_token: Option<WebIdentityToken>,
+ ) -> anyhow::Result<Credentials> {
+-	if let AwsAuth::SubstrateWebIdentity {
+-		substrate_web_identity,
++	if let AwsAuth::WebIdentity {
++		web_identity,
+ 		web_identity_cache,
+ 		..
+ 	} = aws_auth
+ 	{
+-		let minter = minter.ok_or(anyhow::anyhow!(
+-			"substrateWebIdentity needs the substrateEgress policy on the route"
+-		))?;
+-		let session_name = resolved_session_name.ok_or(anyhow::anyhow!(
+-			"substrateWebIdentity session name was not resolved"
+-		))?;
++		let (Some(token), Some(session_name)) = (web_identity_token, resolved_session_name) else {
++			anyhow::bail!("webIdentity token or session name was not resolved");
++		};
+ 		return load_web_identity_credentials(
+ 			client,
+-			substrate_web_identity,
++			web_identity,
+ 			web_identity_cache,
+ 			signing_region,
+-			&minter,
++			token,
+ 			session_name,
+ 		)
+ 		.await;
+@@ -899,9 +916,7 @@ async fn load_source_credentials(
+ 
+ 			Ok(builder.build())
+ 		},
+-		AwsAuth::SubstrateWebIdentity { .. } => Err(anyhow::anyhow!(
+-			"substrateWebIdentity has no source credentials"
+-		)),
++		AwsAuth::WebIdentity { .. } => Err(anyhow::anyhow!("webIdentity has no source credentials")),
+ 		AwsAuth::Implicit { .. } => {
+ 			let cache = aws_auth
+ 				.source_credentials_cache()
+@@ -939,7 +954,8 @@ struct AssumeRoleCacheKey {
+ 	resolved_sts_region: String,
+ 	session_name: Option<String>,
+ 	external_id: Option<String>,
+-	/// For web identity: the actor whose JWT was exchanged, with its UID.
++	/// For web identity: who the exchanged token identifies (see
++	/// `WebIdentityToken::cache_subject`).
+ 	web_identity_subject: Option<String>,
+ 	/// Sorted (key, value) pairs so the cache key is stable regardless of tag order.
+ 	tags: Arc<[(String, String)]>,
+@@ -1014,36 +1030,27 @@ async fn load_assumed_credentials(
+ 		.await
+ }
+ 
+-/// Exchanges the actor's JWT for credentials with STS AssumeRoleWithWebIdentity.
++/// Exchanges the token for credentials with STS AssumeRoleWithWebIdentity.
+ /// The call is unsigned; STS verifies the JWT against the role's OIDC provider.
+ async fn load_web_identity_credentials(
+ 	client: &client::Client,
+-	web_identity: &AwsSubstrateWebIdentity,
++	web_identity: &AwsWebIdentity,
+ 	cache: &AwsAssumeRoleCache,
+ 	region: &str,
+-	minter: &ActorJwtMinter,
++	token: WebIdentityToken,
+ 	session_name: String,
+ ) -> anyhow::Result<Credentials> {
+-	let identity = minter.identity();
+ 	let key = AssumeRoleCacheKey {
+ 		role_arn: web_identity.role_arn.clone(),
+ 		resolved_sts_region: region.to_owned(),
+ 		session_name: Some(session_name.clone()),
+ 		external_id: None,
+-		web_identity_subject: Some(format!(
+-			"actor/{}/{}#{}",
+-			identity.atespace,
+-			identity.actor_name,
+-			identity.actor_uid.as_deref().unwrap_or_default()
+-		)),
++		web_identity_subject: Some(token.cache_subject),
+ 		tags: Arc::from([]),
+ 	};
++	let jwt = token.claims.jwt;
+ 	cache
+ 		.get_or_fetch(key, || async move {
+-			let jwt = minter
+-				.mint(web_identity.audiences.clone(), WEB_IDENTITY_JWT_SECONDS)
+-				.await
+-				.map_err(|e| anyhow::anyhow!("minting the actor JWT: {e}"))?;
+ 			let config = Box::pin(sdk_config(client)).await;
+ 			let sts = aws_sdk_sts::Client::from_conf(
+ 				aws_sdk_sts::config::Builder::from(config)
+@@ -1054,7 +1061,7 @@ async fn load_web_identity_credentials(
+ 				.assume_role_with_web_identity()
+ 				.role_arn(&web_identity.role_arn)
+ 				.role_session_name(&session_name)
+-				.web_identity_token(jwt)
++				.web_identity_token(jwt.expose_secret())
+ 				.send()
+ 				.await
+ 				.map_err(|e| {
+@@ -1071,69 +1078,134 @@ async fn load_web_identity_credentials(
+ 				creds.secret_access_key(),
+ 				Some(creds.session_token().to_owned()),
+ 				SystemTime::try_from(*creds.expiration()).ok(),
+-				"SubstrateWebIdentity",
++				"WebIdentity",
+ 			))
+ 		})
+ 		.await
+ }
+ 
+-/// The actor JWT a session name expression reads, minted only when the session
+-/// name is an expression. The minter caches it, so the STS call on a cache miss
+-/// exchanges the same JWT.
+-async fn web_identity_session_jwt(
+-	web_identity: &AwsSubstrateWebIdentity,
+-	minter: &ActorJwtMinter,
+-) -> anyhow::Result<Option<String>> {
+-	if web_identity
+-		.session_name
+-		.as_ref()
+-		.and_then(AwsSessionName::expression)
+-		.is_none()
+-	{
+-		return Ok(None);
++/// What a `webIdentity.token` source needs from the request, taken before any
++/// await so the request is not held across one.
++enum WebIdentitySource {
++	Request(crate::http::jwt::Claims),
++	Substrate {
++		minter: ActorJwtMinter,
++		audiences: Vec<String>,
++	},
++}
++
++fn web_identity_source(
++	web_identity: &AwsWebIdentity,
++	req: &http::Request,
++) -> anyhow::Result<WebIdentitySource> {
++	match &web_identity.token {
++		AwsWebIdentityToken::Request {} => req
++			.extensions()
++			.get::<crate::http::jwt::Claims>()
++			.cloned()
++			.map(WebIdentitySource::Request)
++			.ok_or(anyhow::anyhow!(
++				"webIdentity token.request needs a JWT authentication policy on the route"
++			)),
++		AwsWebIdentityToken::Substrate { audiences } => req
++			.extensions()
++			.get::<ActorJwtMinter>()
++			.cloned()
++			.map(|minter| WebIdentitySource::Substrate {
++				minter,
++				audiences: audiences.clone(),
++			})
++			.ok_or(anyhow::anyhow!(
++				"webIdentity token.substrate needs the substrateEgress policy on the route"
++			)),
+ 	}
+-	minter
+-		.mint(web_identity.audiences.clone(), WEB_IDENTITY_JWT_SECONDS)
+-		.await
+-		.map(Some)
+-		.map_err(|e| anyhow::anyhow!("minting the actor JWT: {e}"))
+ }
+ 
+-/// The role session name for the actor's web identity session. An expression
+-/// sees the claims of the actor JWT as `jwt`. The JWT comes from ate-api-server
+-/// and STS verifies it, so its claims are read here without verification.
++/// The JWT to exchange, with what the gateway derives from it.
++struct WebIdentityToken {
++	/// The token and its claims, which session name expressions see as `jwt`.
++	claims: crate::http::jwt::Claims,
++	/// Identifies whose credentials these are in the credential cache.
++	cache_subject: String,
++	/// The session name when `sessionName` is unset.
++	default_session_name: String,
++}
++
++impl WebIdentitySource {
++	async fn token(self) -> anyhow::Result<WebIdentityToken> {
++		match self {
++			// The route's JWT policy validated this token. A token can carry
++			// claims STS reads, such as session tags, so each distinct token is
++			// exchanged once.
++			Self::Request(claims) => {
++				let sub = claims
++					.inner
++					.get("sub")
++					.and_then(|sub| sub.as_str())
++					.ok_or(anyhow::anyhow!("the request's JWT has no sub claim"))?;
++				let default_session_name = session_name_from(sub);
++				let digest = crate::crypto::digest::sha256(claims.jwt.expose_secret().as_bytes());
++				Ok(WebIdentityToken {
++					cache_subject: format!("token#{}", hex::encode(digest)),
++					default_session_name,
++					claims,
++				})
++			},
++			// Substrate mints the same claims for an actor each time, so
++			// credentials are cached per actor. The minter caches the JWT too.
++			// STS verifies it, so its claims are read here without verification.
++			Self::Substrate { minter, audiences } => {
++				let jwt = minter
++					.mint(audiences, WEB_IDENTITY_JWT_SECONDS)
++					.await
++					.map_err(|e| anyhow::anyhow!("minting the actor JWT: {e}"))?;
++				let inner = jsonwebtoken::dangerous::insecure_decode::<
++					serde_json::Map<String, serde_json::Value>,
++				>(&jwt)
++				.map_err(|e| anyhow::anyhow!("decoding the actor JWT: {e}"))?
++				.claims;
++				let identity = minter.identity();
++				Ok(WebIdentityToken {
++					claims: crate::http::jwt::Claims {
++						inner,
++						jwt: SecretString::from(jwt),
++					},
++					cache_subject: format!(
++						"actor/{}/{}#{}",
++						identity.atespace,
++						identity.actor_name,
++						identity.actor_uid.as_deref().unwrap_or_default()
++					),
++					default_session_name: session_name_from(&format!(
++						"{}.{}",
++						identity.atespace, identity.actor_name
++					)),
++				})
++			},
++		}
++	}
++}
++
++/// The role session name for a web identity session. An expression sees the
++/// claims of the token being exchanged as `jwt`.
+ fn resolve_web_identity_session_name(
+-	web_identity: &AwsSubstrateWebIdentity,
+-	identity: &ActorIdentity,
+-	jwt: Option<String>,
++	web_identity: &AwsWebIdentity,
++	token: &WebIdentityToken,
+ 	req: &http::Request,
+ ) -> anyhow::Result<String> {
+ 	let Some(name) = &web_identity.session_name else {
+-		return Ok(web_identity_session_name(
+-			&identity.atespace,
+-			&identity.actor_name,
+-		));
+-	};
+-	let Some(jwt) = jwt else {
+-		return name.resolve(req);
+-	};
+-	let inner =
+-		jsonwebtoken::dangerous::insecure_decode::<serde_json::Map<String, serde_json::Value>>(&jwt)
+-			.map_err(|e| anyhow::anyhow!("decoding the actor JWT: {e}"))?
+-			.claims;
+-	let claims = crate::http::jwt::Claims {
+-		inner,
+-		jwt: SecretString::from(jwt),
++		validate_session_name(&token.default_session_name)?;
++		return Ok(token.default_session_name.clone());
+ 	};
+ 	let mut exec = cel::Executor::new_request(req);
+-	exec.jwt = cel::ExtensionOrDirect::Direct(Some(&claims));
++	exec.jwt = cel::ExtensionOrDirect::Direct(Some(&token.claims));
+ 	name.resolve_with(&exec)
+ }
+ 
+-/// The role session name for an actor, `<atespace>.<name>`, as AWS allows it:
+-/// at most 64 characters from `[\w+=,.@-]`.
+-fn web_identity_session_name(atespace: &str, actor_name: &str) -> String {
+-	format!("{atespace}.{actor_name}")
++/// `name` as AWS allows a session name: at most 64 characters from
++/// `[\w+=,.@-]`, with any other character replaced by `.`.
++fn session_name_from(name: &str) -> String {
++	name
+ 		.chars()
+ 		.map(|c| {
+ 			if c.is_ascii_alphanumeric() || "_+=,.@-".contains(c) {
+@@ -1236,60 +1308,125 @@ mod web_identity_tests {
+ 	}
+ 
+ 	#[test]
+-	fn web_identity_session_name_follows_aws_rules() {
++	fn session_name_from_follows_aws_rules() {
+ 		assert_eq!(
+-			web_identity_session_name("aws-fed", "s3-agent-1"),
++			session_name_from("aws-fed.s3-agent-1"),
+ 			"aws-fed.s3-agent-1"
+ 		);
+-		let long = web_identity_session_name(&"a".repeat(40), &"b".repeat(40));
+-		assert_eq!(long.len(), 64);
++		assert_eq!(
++			session_name_from("actor/aws-fed/s3-agent-1"),
++			"actor.aws-fed.s3-agent-1"
++		);
++		assert_eq!(session_name_from(&"a".repeat(80)).len(), 64);
+ 	}
+ 
+ 	#[test]
+-	fn substrate_web_identity_config_parses() {
+-		let auth: AwsAuth = serde_json::from_value(serde_json::json!({
+-			"region": "us-west-2",
+-			"serviceName": "s3",
+-			"substrateWebIdentity": {"roleArn": "arn:aws:iam::123456789012:role/actor"},
++	fn web_identity_config_parses() {
++		for (token, want_audiences) in [
++			(
++				serde_json::json!({"substrate": {}}),
++				Some(vec!["sts.amazonaws.com"]),
++			),
++			(
++				serde_json::json!({"substrate": {"audiences": ["a", "b"]}}),
++				Some(vec!["a", "b"]),
++			),
++			(serde_json::json!({"request": {}}), None),
++		] {
++			let auth: AwsAuth = serde_json::from_value(serde_json::json!({
++				"region": "us-west-2",
++				"serviceName": "s3",
++				"webIdentity": {"roleArn": "arn:aws:iam::123456789012:role/actor", "token": token},
++			}))
++			.unwrap_or_else(|e| panic!("{token}: {e}"));
++			let AwsAuth::WebIdentity { web_identity, .. } = auth else {
++				panic!("{token}: parsed as another variant: {auth:?}");
++			};
++			assert!(web_identity.session_name.is_none());
++			let audiences = match web_identity.token {
++				AwsWebIdentityToken::Substrate { audiences } => Some(audiences),
++				AwsWebIdentityToken::Request {} => None,
++			};
++			assert_eq!(
++				audiences,
++				want_audiences.map(|a| a.into_iter().map(String::from).collect()),
++				"{token}"
++			);
++		}
++	}
++
++	fn claims(inner: serde_json::Value, jwt: &str) -> crate::http::jwt::Claims {
++		crate::http::jwt::Claims {
++			inner: serde_json::from_value(inner).unwrap(),
++			jwt: SecretString::from(jwt.to_owned()),
++		}
++	}
++
++	#[tokio::test]
++	async fn web_identity_request_token() {
++		let web_identity: AwsWebIdentity = serde_json::from_value(serde_json::json!({
++			"roleArn": "arn:aws:iam::123456789012:role/user",
++			"token": {"request": {}},
+ 		}))
+ 		.unwrap();
+-		let AwsAuth::SubstrateWebIdentity {
+-			substrate_web_identity,
+-			..
+-		} = auth
+-		else {
+-			panic!("parsed as another variant: {auth:?}");
+-		};
+-		assert_eq!(substrate_web_identity.audiences, vec!["sts.amazonaws.com"]);
+-		assert!(substrate_web_identity.session_name.is_none());
++		let mut req = request(None);
++		assert!(web_identity_source(&web_identity, &req).is_err());
++
++		req.extensions_mut().insert(claims(
++			serde_json::json!({"iss": "https://idp.example.com", "sub": "user:alice@example.com"}),
++			"a.b.c",
++		));
++		let token = web_identity_source(&web_identity, &req)
++			.unwrap()
++			.token()
++			.await
++			.unwrap();
++		assert_eq!(token.default_session_name, "user.alice@example.com");
++		assert_eq!(
++			token.cache_subject,
++			format!(
++				"token#{}",
++				hex::encode(crate::crypto::digest::sha256(b"a.b.c"))
++			)
++		);
++
++		req
++			.extensions_mut()
++			.insert(claims(serde_json::json!({}), "a.b.c"));
++		assert!(
++			web_identity_source(&web_identity, &req)
++				.unwrap()
++				.token()
++				.await
++				.is_err()
++		);
++	}
++
++	#[test]
++	fn web_identity_substrate_token_needs_substrate_egress() {
++		let web_identity: AwsWebIdentity = serde_json::from_value(serde_json::json!({
++			"roleArn": "arn:aws:iam::123456789012:role/actor",
++			"token": {"substrate": {}},
++		}))
++		.unwrap();
++		assert!(web_identity_source(&web_identity, &request(None)).is_err());
+ 	}
+ 
+ 	#[test]
+ 	fn web_identity_session_name_from_config() {
+-		let identity = ActorIdentity {
+-			atespace: "aws-fed".to_owned(),
+-			actor_name: "s3-signed-1".to_owned(),
+-			actor_uid: None,
+-		};
+ 		// Claims as Substrate mints them; the signature is not checked here.
+-		let jwt = |claims: serde_json::Value| {
+-			let encode = |v: &serde_json::Value| {
+-				base64::Engine::encode(
+-					&base64::engine::general_purpose::URL_SAFE_NO_PAD,
+-					v.to_string(),
+-				)
+-			};
+-			format!(
+-				"{}.{}.sig",
+-				encode(&serde_json::json!({"alg": "RS256"})),
+-				encode(&claims)
+-			)
++		let actor = WebIdentityToken {
++			claims: claims(
++				serde_json::json!({
++					"sub": "actor/aws-fed/s3-signed-1",
++					"aud": "sts.amazonaws.com",
++					"actor.ate.dev": {"atespace": "aws-fed", "actorName": "s3-signed-1", "actorUID": "1234"},
++				}),
++				"a.b.c",
++			),
++			cache_subject: "actor/aws-fed/s3-signed-1#1234".to_owned(),
++			default_session_name: "aws-fed.s3-signed-1".to_owned(),
+ 		};
+-		let claims = serde_json::json!({
+-			"sub": "actor/aws-fed/s3-signed-1",
+-			"aud": "sts.amazonaws.com",
+-			"actor.ate.dev": {"atespace": "aws-fed", "actorName": "s3-signed-1", "actorUID": "1234"},
+-		});
+ 		for (session_name, want) in [
+ 			(serde_json::Value::Null, Some("aws-fed.s3-signed-1")),
+ 			(serde_json::json!("fixed-name"), Some("fixed-name")),
+@@ -1308,18 +1445,13 @@ mod web_identity_tests {
+ 			// STS rejects '/', so the request fails instead of signing.
+ 			(serde_json::json!({"expression": "jwt.sub"}), None),
+ 		] {
+-			let web_identity: AwsSubstrateWebIdentity = serde_json::from_value(serde_json::json!({
++			let web_identity: AwsWebIdentity = serde_json::from_value(serde_json::json!({
+ 				"roleArn": "arn:aws:iam::123456789012:role/actor",
++				"token": {"substrate": {}},
+ 				"sessionName": session_name,
+ 			}))
+ 			.unwrap_or_else(|e| panic!("{session_name}: {e}"));
+-			let token = web_identity
+-				.session_name
+-				.as_ref()
+-				.and_then(AwsSessionName::expression)
+-				.map(|_| jwt(claims.clone()));
+-			let got =
+-				resolve_web_identity_session_name(&web_identity, &identity, token, &request(None)).ok();
++			let got = resolve_web_identity_session_name(&web_identity, &actor, &request(None)).ok();
+ 			assert_eq!(got.as_deref(), want, "{session_name}");
+ 		}
+ 	}
+diff --git a/crates/agentgateway/src/http/auth/tests.rs b/crates/agentgateway/src/http/auth/tests.rs
+index 997eabfb39..77d03cc2da 100644
+--- a/crates/agentgateway/src/http/auth/tests.rs
++++ b/crates/agentgateway/src/http/auth/tests.rs
+@@ -249,6 +249,23 @@ fn test_aws_auth_cel_expressions_include_tags_and_session_name() {
+ 	);
+ }
+ 
++#[test]
++fn test_aws_web_identity_cel_expressions_include_session_name() {
++	let auth: AwsAuth = serde_json::from_value(serde_json::json!({
++		"webIdentity": {
++			"roleArn": "arn:aws:iam::123456789012:role/my-role",
++			"token": {"request": {}},
++			"sessionName": {"expression": "request.headers[\"x-team\"]"}
++		}
++	}))
++	.expect("should deserialize");
++	let expressions: Vec<&str> = auth
++		.cel_expressions()
++		.map(|e| e.original_expression.as_str())
++		.collect();
++	assert_eq!(expressions, vec![r#"request.headers["x-team"]"#]);
++}
++
+ #[test]
+ fn test_aws_session_name_rejects_invalid_expression() {
+ 	let result = serde_json::from_value::<AwsAssumeRole>(serde_json::json!({
+-- 
+2.52.0
+

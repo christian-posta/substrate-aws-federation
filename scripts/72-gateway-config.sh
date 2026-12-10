@@ -5,9 +5,10 @@
 #   shared-session  the experiment in walkthrough step 10: stock AgentGateway signs every
 #                   actor's requests with one hour of credentials for one test role
 #                   (scripts/71-shared-session-role.sh)
-#   web-identity    gateway federation, walkthrough step 9: patched AgentGateway mints
-#                   each actor's JWT and signs with that actor's credentials from
-#                   AssumeRoleWithWebIdentity on the actor role. The session is named
+#   web-identity    gateway federation, walkthrough step 9: patched AgentGateway's
+#                   webIdentity with token.substrate mints each actor's JWT and signs
+#                   with that actor's credentials from AssumeRoleWithWebIdentity on
+#                   the actor role. The session is named
 #                   <atespace>.<name> unless SESSION_NAME (a fixed name) or
 #                   SESSION_NAME_EXPR (CEL; jwt holds the actor JWT's claims) is set:
 #                     SESSION_NAME_EXPR='jwt.sub.replace("actor/", "").replace("/", ".")'
@@ -54,8 +55,8 @@ case "${mode}" in
     [[ -z "${SESSION_NAME:-}" || -z "${SESSION_NAME_EXPR:-}" ]] || die "set SESSION_NAME or SESSION_NAME_EXPR, not both"
     auth="$(jq -nc --arg region "${AWS_REGION}" --arg role "${role_arn}" \
       --arg name "${SESSION_NAME:-}" --arg expr "${SESSION_NAME_EXPR:-}" '
-      {aws: {region: $region, serviceName: "s3", substrateWebIdentity: (
-        {roleArn: $role, audiences: ["sts.amazonaws.com"]}
+      {aws: {region: $region, serviceName: "s3", webIdentity: (
+        {roleArn: $role, token: {substrate: {audiences: ["sts.amazonaws.com"]}}}
         + (if $name != "" then {sessionName: $name} elif $expr != "" then {sessionName: {expression: $expr}} else {} end)
       )}}')"
     ;;

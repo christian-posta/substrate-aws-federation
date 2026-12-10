@@ -38,7 +38,7 @@ So stock AgentGateway can sign only with non-default SDK settings and small bodi
 
 ### Phase 2: gateway federation (done)
 
-Patch AgentGateway so the S3 route signs with each actor's own credentials, from `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT. Also, sign the payload hash the SDK declared instead of buffering the body. The patch is in `patches/`: two commits on branch `aws-web-identity`, based on AgentGateway `main` at `722c4f1bca`. The second lets the route configure the session name, as `assumeRole.sessionName` does. [gateway-federation.md](gateway-federation.md) describes it and the results.
+Patch AgentGateway so the S3 route signs with each actor's own credentials, from `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT. Also, sign the payload hash the SDK declared instead of buffering the body. The patch is in `patches/`: three commits on branch `aws-web-identity`, based on AgentGateway `main` at `722c4f1bca`. The second lets the route configure the session name, as `assumeRole.sessionName` does. The third makes the exchange generic: `webIdentity` takes its JWT from `token.substrate` or from the caller's validated JWT (`token.request`). [gateway-federation.md](gateway-federation.md) describes it and the results.
 
 **Exit (met):** per-actor federation through the egress gateway with the same trust and prefixes as broker federation, no broker, and no AWS key in the actor.
 
@@ -69,7 +69,7 @@ Replace the hand-edited ConfigMap route with something supported, following #974
 | # | Change | Where | Kind | State |
 |---|---|---|---|---|
 | A | S3 route with `backendAuth: aws` and header removal in `atenet-egress-agentgateway-config` | Substrate install | configuration, by `scripts/72-gateway-config.sh`; temporary, replaced by phase 3 | done |
-| 1 | `backendAuth.aws.substrateWebIdentity`: `AssumeRoleWithWebIdentity` with a Substrate-minted actor JWT, cached per actor | AgentGateway | code, `patches/` | done |
+| 1 | `backendAuth.aws.webIdentity`: `AssumeRoleWithWebIdentity` with a JWT from `token.substrate` (minted for the actor, cached per actor) or `token.request` (the caller's validated JWT) | AgentGateway | code, `patches/` | done |
 | 2 | Sign the client's declared `x-amz-content-sha256` instead of buffering and signing the body; refuse chunk-signed uploads | AgentGateway | code, `patches/` | done; phase 1 confirms it's needed |
 | 3 | Egress gateway takes routes and policies from xDS, matched by hostname | AgentGateway and Substrate install | code and configuration, proposed in #974 | phase 3 |
 | 4 | Per-actor AgentGateway policy as `Any` in EgressPolicy, or a first-class AWS effect | Substrate API | code and API, proposed in #974 | phase 3, only for per-actor roles |

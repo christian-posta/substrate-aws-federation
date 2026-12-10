@@ -690,7 +690,7 @@ localhost:5001/agentgateway:awsfed-86f0475d72@sha256:09b6697da95a64114171690fcc2
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
 
-- adds `substrateWebIdentity` to `backendAuth.aws`. `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)).
+- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)).
 - signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
 
 ### 9.2 Run it in the egress gateway and the router
@@ -735,12 +735,14 @@ yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/eg
 "aws":
   "region": "us-west-2"
   "serviceName": "s3"
-  "substrateWebIdentity":
+  "webIdentity":
     "roleArn": "arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev"
-    "audiences": ["sts.amazonaws.com"]
+    "token":
+      "substrate":
+        "audiences": ["sts.amazonaws.com"]
 ```
 
-Look for: the actor role from step 1, and the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix.
+Look for: the actor role from step 1, and `token.substrate`: the gateway mints the actor's JWT with the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix.
 
 ### 9.5 A template with placeholder keys
 

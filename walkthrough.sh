@@ -125,7 +125,7 @@ signing_mode() { # off, shared-session, or web-identity: the egress gateway's S3
 	auth=$(yq -o json -I0 '[.binds[].listeners[].routes[]? | select(.name == "aws-s3-signing") | .backends[0].policies.backendAuth.aws]' <<<"$cfg" 2>/dev/null)
 	case "$auth" in
 	"" | "[]") echo off ;;
-	*substrateWebIdentity*) echo web-identity ;;
+	*webIdentity*) echo web-identity ;;
 	*) echo shared-session ;;
 	esac
 }
@@ -755,12 +755,12 @@ needs an AgentGateway checkout with patches/ applied (AGW_SRC; see the script's 
 	run "Run it in the egress gateway and the router" "AGW_IMAGE=\"\$(tail -1 .state/agw-image.txt)\" scripts/70-agentgateway.sh" \
 		"Setting atenet-egress to localhost:5001/agentgateway:awsfed-… · successfully rolled out"
 	run "Sign with each actor's web identity" "scripts/72-gateway-config.sh web-identity" \
-		"Configuration is valid! (stock AgentGateway rejects substrateWebIdentity) · successfully rolled out"
+		"Configuration is valid! (stock AgentGateway rejects webIdentity) · successfully rolled out"
 	cmd X <<'EOF'
 yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
 EOF
 	run "The signing route: a role, no keys" "$X" \
-		"aws: region, serviceName s3, substrateWebIdentity: the actor role's ARN, audience sts.amazonaws.com. No keys."
+		"aws: region, serviceName s3, webIdentity: the actor role's ARN, token.substrate with audience sts.amazonaws.com. No keys."
 	run "A template with placeholder keys" "TEMPLATE=s3-agent-signed scripts/60-deploy-actor.sh" \
 		"Creating ActorTemplate s3-agent-signed, then its golden snapshot (about a minute), or \"already exists\""
 	cmd X <<'EOF'
