@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 900" width="1020" height="900" role="img" aria-label="Gateway federation flow: boto3 in s3-signed-1 signs a PutObject with placeholder keys from its environment. atunnel carries the connection to the egress gateway over mTLS with a worker-for-actor certificate. The S3 https rule sends the request to the signing route, which removes the SDK's signature headers. On the actor's first request, or when its cached credentials are about to expire, the gateway mints an actor JWT for s3-signed-1 through ate-api-server and passes it to STS AssumeRoleWithWebIdentity, which checks it and returns one-hour credentials. The gateway caches them per actor, signs the request with them, and sends it to S3, where the own-prefix policy allows only the actor's prefix. The actor never holds the JWT or the credentials.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 900" width="1020" height="900" role="img" aria-label="Gateway federation flow: boto3 in s3-signed-1 signs a PutObject with placeholder keys from its environment. atunnel carries the connection to the egress gateway over mTLS with a worker-for-actor certificate. The S3 https rule sends the request to the signing route, which removes the SDK's signature headers. On the actor's first request, or in the minutes before its cached credentials expire, the gateway mints an actor JWT for s3-signed-1 through ate-api-server and passes it to STS AssumeRoleWithWebIdentity, which checks it and returns credentials, for one hour by default. The gateway caches them per actor, signs the request with them, and sends it to S3, where the own-prefix policy allows only the actor's prefix. The actor never holds the JWT or the credentials.">
 <style>
 text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
 .m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px}
@@ -23,7 +23,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
 <marker id="j" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="ahj"/></marker>
 </defs>
 <rect class="bg" width="1020" height="900"/>
-<text x="20" y="28" class="t">Gateway federation: the egress gateway signs for the actor (walkthrough step 10)</text>
+<text x="20" y="28" class="t">Gateway federation: the egress gateway signs for the actor (walkthrough step 9)</text>
 
 <!-- participants -->
 <rect class="box" x="15" y="44" width="150" height="52" rx="6"/>
@@ -75,7 +75,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
 
 <!-- 3-6: only when the actor has no cached credentials -->
 <rect class="grp" x="330" y="318" width="540" height="304" rx="8"/>
-<text x="342" y="337" class="n jwt">first request, or a minute before the cached credentials expire</text>
+<text x="342" y="337" class="n jwt">first request, or one in the minutes before the cached credentials expire</text>
 
 <line class="jw" x1="425" y1="384" x2="600" y2="384" marker-end="url(#j)"/>
 <text x="512" y="361" text-anchor="middle" class="jwt h">3  mint an actor JWT</text>
@@ -94,7 +94,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
 <text x="692" y="555" class="n">sub like <tspan class="m">actor/aws-fed/*</tspan> ✓</text>
 
 <line class="cr ret" x1="770" y1="604" x2="425" y2="604" marker-end="url(#c)"/>
-<text x="597" y="581" text-anchor="middle" class="crt h">5  credentials, 1 hour</text>
+<text x="597" y="581" text-anchor="middle" class="crt h">5  credentials, 1 hour by default</text>
 <text x="597" y="596" text-anchor="middle" class="n mu h">cached in the gateway for s3-signed-1</text>
 
 <!-- 6, 7: S3 -->
@@ -111,5 +111,5 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}
 <text x="512" y="792" text-anchor="middle" class="h">7  200, back through the gateway and atunnel</text>
 
 <text x="20" y="872" class="n mu">Purple: the actor JWT. Blue: AWS credentials. Both stay in the gateway; the actor only ever has the placeholders, so it has nothing worth copying.</text>
-<text x="20" y="890" class="n mu">Same trust as broker federation: one role for every actor, the JWT's sub names the session and, through ${sub}, the only prefix it can reach.</text>
+<text x="20" y="890" class="n mu">Same trust as broker federation: one role for every actor; the gateway names each session, and the JWT's sub, through ${sub}, sets the only prefix it can reach.</text>
 </svg>

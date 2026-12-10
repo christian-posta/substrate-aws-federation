@@ -2,6 +2,8 @@
 
 An Agent Substrate Actor calls S3 with credentials AWS issued to that Actor's own identity. AWS verifies a JWT that Substrate minted for the Actor, through an IAM OIDC provider that trusts Substrate's issuer. Substrate runs on a local kind cluster; nothing in AWS can reach the cluster.
 
+A [3½-minute video](demo/gateway-federation.mp4) shows gateway federation running end to end: walkthrough step 9, recorded live.
+
 The POC shows two ways to do it, named after where the AWS token exchange happens:
 
 | | Broker federation | Gateway federation |
@@ -43,7 +45,7 @@ There's no broker. The egress gateway, running AgentGateway with this POC's patc
 1. The actor's template has placeholder AWS keys, so its SDK signs S3 requests with worthless keys and never fetches credentials.
 2. The actor's egress policy has an `https` rule for S3, so the gateway terminates TLS, and the request reaches the gateway's signing route.
 3. The route removes the SDK's signature: `Authorization` (where the `Signature` is), `X-Amz-Date`, and `X-Amz-Security-Token`. It keeps `X-Amz-Content-SHA256`, which describes the body, and signs over it.
-4. The gateway mints the actor's JWT and passes it to STS `AssumeRoleWithWebIdentity`, which checks it exactly as for the broker and returns one-hour credentials for that actor. The gateway names the session `<atespace>.<name>`, or as the route's `sessionName` says, and AWS doesn't check the name ([details](docs/gateway-federation.md#how-the-gateway-names-each-actors-session)). It caches the credentials per actor.
+4. The gateway mints the actor's JWT and passes it to STS `AssumeRoleWithWebIdentity`, which checks it exactly as for the broker and returns credentials for that actor, for one hour by default. The gateway names the session `<atespace>.<name>`, or as the route's `sessionName` says, and AWS doesn't check the name ([details](docs/gateway-federation.md#how-the-gateway-names-each-actors-session)). It caches the credentials per actor.
 5. The gateway signs the request with them and sends it to S3, where the same `${sub}` policy limits the actor to its own prefix.
 
 The actor never holds anything worth copying, and the gateway logs every S3 request with the actor that made it. It doesn't work on stock AgentGateway 1.8.1: it needs [two changes in AgentGateway](docs/gateway-federation.md#what-agentgateway-needs-stock-v181-and-the-patch), in this POC's patch, plus a hand-edited gateway configuration. Presigned URLs stop working. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in detail: the actor's template and policy, an S3 request captured before and after the gateway, the signing route, what the patch changes, and what we proved. Walkthrough step 9 runs it (`./walkthrough.sh gateway`). Step 10 is an optional experiment with stock AgentGateway.

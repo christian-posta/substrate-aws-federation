@@ -1,0 +1,9 @@
+{"window": "substrate-aws-federation — ./walkthrough.sh gateway",
+ "segments": [
+  {"card": ["Substrate actors → AWS S3, signed by the gateway", "Gateway federation: the egress gateway exchanges each actor's Substrate JWT\nat STS AssumeRoleWithWebIdentity and signs its S3 requests.\nThe actor holds only placeholder keys.\n\nWalkthrough step 9, recorded live: kind + Substrate v1.0.1 + AWS us-west-2"], "seconds": 7},
+  {"image": "flow.png", "seconds": 14},
+  {"cast": "step9.cast"},
+  {"card": ["A few minutes later: CloudTrail", "One AssumeRoleWithWebIdentity per actor, made by the gateway from the cluster's address.\nuser is the JWT's sub, which AWS verified. session is the name the gateway chose."], "seconds": 6},
+  {"cast": "trail.cast", "end_hold": 10},
+  {"card": ["Every request signed with that actor's own AWS session", "No AWS key in the actor · per-actor prefixes through ${sub} · no broker\n\nPOC: substrate-aws-federation, docs/gateway-federation.md\nAgentGateway patch: patches/, 4 commits on upstream main"], "seconds": 7}
+ ]}
