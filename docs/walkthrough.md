@@ -684,13 +684,13 @@ scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
 ```
 
 ```
-==> Building localhost:5001/agentgateway:awsfed-0a785c0056 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
-localhost:5001/agentgateway:awsfed-0a785c0056@sha256:1500562cc730658ee8f5ecb48335af62d889de8bdcb80bd1abd5a7a59aaf4cec
+==> Building localhost:5001/agentgateway:awsfed-86f0475d72 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-86f0475d72@sha256:09b6697da95a64114171690fcc2d892f255271d9ee23cec798fcc3111351c7d6
 ```
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
 
-- adds `substrateWebIdentity` to `backendAuth.aws`. `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it.
+- adds `substrateWebIdentity` to `backendAuth.aws`. `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)).
 - signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
 
 ### 9.2 Run it in the egress gateway and the router
@@ -712,7 +712,7 @@ scripts/72-gateway-config.sh web-identity
 ```
 
 ```
-==> Validating with localhost:5001/agentgateway:awsfed-0a785c0056@sha256:1500562cc730658ee8f5ecb48335af62d889de8bdcb80bd1abd5a7a59aaf4cec
+==> Validating with localhost:5001/agentgateway:awsfed-86f0475d72@sha256:09b6697da95a64114171690fcc2d892f255271d9ee23cec798fcc3111351c7d6
 Configuration is valid!
 
 ==> Applying atenet-egress-agentgateway-config (web-identity)

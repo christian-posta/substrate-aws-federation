@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 640" width="1020" height="640" role="img" aria-label="Where the two names of an actor's role session come from. The egress gateway mints the actor's JWT, signed with Substrate's issuer key, with sub actor/aws-fed/s3-signed-1 and no role_session_name claim. It calls STS AssumeRoleWithWebIdentity with RoleArn from the route configuration, RoleSessionName aws-fed.s3-signed-1 built in the gateway's code, and the JWT. STS verifies the JWT's signature, aud and sub, and checks only the format of RoleSessionName. The session CloudTrail recorded carries both: the session name in its ARN and assumedRoleId, chosen by the gateway, and subjectFromWebIdentityToken actor/aws-fed/s3-signed-1, which AWS took from the verified JWT and which policies read as ${issuer:sub}.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 640" width="1020" height="640" role="img" aria-label="Where the two names of an actor's role session come from. The egress gateway mints the actor's JWT, signed with Substrate's issuer key, with sub actor/aws-fed/s3-signed-1 and no role_session_name claim. It calls STS AssumeRoleWithWebIdentity with RoleArn from the route configuration, RoleSessionName aws-fed.s3-signed-1, which the gateway chooses (by default atespace.name, or from the route's sessionName), and the JWT. STS verifies the JWT's signature, aud and sub, and checks only the format of RoleSessionName. The session CloudTrail recorded carries both: the session name in its ARN and assumedRoleId, chosen by the gateway, and subjectFromWebIdentityToken actor/aws-fed/s3-signed-1, which AWS took from the verified JWT and which policies read as ${issuer:sub}.">
 <style>
 text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
 .m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
@@ -21,8 +21,8 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}.box{fill:
 <rect class="gw" x="250" y="48" width="520" height="104" rx="6"/>
 <text x="268" y="70" class="b">egress gateway (AgentGateway with the POC's patch)</text>
 <text x="268" y="92" class="n">roleArn: from the route's <tspan class="m">substrateWebIdentity</tspan> configuration</text>
-<text x="268" y="112" class="n c">session name: built in code, <tspan class="m">web_identity_session_name()</tspan>, as</text>
-<text x="268" y="130" class="n c"><tspan class="m">&lt;atespace&gt;.&lt;name&gt;</tspan> of the actor on this connection. Not configurable.</text>
+<text x="268" y="112" class="n c">session name: <tspan class="m">&lt;atespace&gt;.&lt;name&gt;</tspan> of the actor on this connection,</text>
+<text x="268" y="130" class="n c">or the route's <tspan class="m">sessionName</tspan>: a fixed name, or CEL over the JWT's claims</text>
 
 <line class="ln" x1="300" y1="152" x2="200" y2="196" marker-end="url(#a)"/>
 <text x="160" y="172" class="n mu h">mints</text>
@@ -36,7 +36,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}.box{fill:
 <text x="36" y="264" class="m">iss: https://d3l6degu2gkqs3.cloudfront.net</text>
 <text x="36" y="282" class="m v">sub: actor/aws-fed/s3-signed-1</text>
 <text x="36" y="300" class="m">aud: sts.amazonaws.com</text>
-<text x="36" y="318" class="m">actor.ate.dev: atespace, name, uid</text>
+<text x="36" y="318" class="m">actor.ate.dev: atespace, actorName, actorUID</text>
 <text x="36" y="336" class="m">exp, nbf, iat, jti</text>
 <text x="36" y="366" class="n mu">no https://aws.amazon.com/role_session_name</text>
 <text x="36" y="384" class="n mu">claim: Substrate's JWT has no field for it</text>
@@ -52,7 +52,7 @@ text{fill:#e6edf3}.mu{fill:#9198a1}.h{stroke:#0d1117}.bg{fill:#0d1117}.box{fill:
 <text x="390" y="298" class="n mu">from the route configuration</text>
 <text x="376" y="322" class="m">roleSessionName:</text>
 <text x="390" y="340" class="m c">aws-fed.s3-signed-1</text>
-<text x="390" y="356" class="n mu">from the gateway's code</text>
+<text x="390" y="356" class="n mu">chosen by the gateway</text>
 <text x="376" y="380" class="m">WebIdentityToken: &lt;the JWT&gt;</text>
 <text x="390" y="396" class="n mu">minted for this actor</text>
 

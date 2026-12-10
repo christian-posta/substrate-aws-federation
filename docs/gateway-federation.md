@@ -154,14 +154,14 @@ backends:
 
 - **`substrateEgress`** is what the catch-all route already runs for every actor connection: it identifies the actor, checks its egress policy, and applies its effects. Keeping it means the signing route can't be used to reach S3 by an actor whose egress policy doesn't allow it.
 - **`requestHeaderModifier`** removes the SDK's signature headers before the gateway signs.
-- **`backendAuth.aws.substrateWebIdentity`** is new in the patch. It names the role and the audience; there are no keys in the configuration. `roleArn` is the IAM role to assume, not the actor's identity. `AssumeRoleWithWebIdentity` requires the caller to name a role, and AWS's OIDC federation has no mapping from a JWT to a role: the role's trust policy only decides whether this JWT may assume it. The broker names the same role in its `ROLE_ARN` variable. One role serves every actor, because each session carries its actor's `sub`, and through `${sub}` the role's policy gives each session its own prefix. The configuration has no session name: the gateway names each session in code (see [the next section](#how-the-gateway-names-each-actors-session)). A different role per actor would need a mapping on the Substrate side, which is the per-actor policy in phase 3 of [the plan](gateway-federation-plan.md).
+- **`backendAuth.aws.substrateWebIdentity`** is new in the patch. It names the role and the audience; there are no keys in the configuration. `roleArn` is the IAM role to assume, not the actor's identity. `AssumeRoleWithWebIdentity` requires the caller to name a role, and AWS's OIDC federation has no mapping from a JWT to a role: the role's trust policy only decides whether this JWT may assume it. The broker names the same role in its `ROLE_ARN` variable. One role serves every actor, because each session carries its actor's `sub`, and through `${sub}` the role's policy gives each session its own prefix. Without `sessionName`, the gateway names each session `<atespace>.<name>`. With it, a fixed name or a CEL expression over the actor JWT's claims names it (see [the next section](#how-the-gateway-names-each-actors-session)). A different role per actor would need a mapping on the Substrate side, which is the per-actor policy in phase 3 of [the plan](gateway-federation-plan.md).
 
 The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. A supported way to configure this is phase 3 of [the plan](gateway-federation-plan.md).
 
 ## How the gateway names each actor's session
 
 > [!IMPORTANT]
-> The session name is not configured anywhere, and AWS doesn't derive it. The patched gateway builds it in code, `<atespace>.<name>`, from the actor on the connection, and passes it to STS as `RoleSessionName`. AWS checks only its format. What AWS verifies is the JWT's `sub`, and that's what the POC's policies use.
+> AWS doesn't derive the session name. The patched gateway chooses it and passes it to STS as `RoleSessionName`. By default it's `<atespace>.<name>` of the actor on the connection. The route's `substrateWebIdentity.sessionName` can set it instead, as a fixed name or a CEL expression over the actor JWT's claims. AWS checks only its format. What AWS verifies is the JWT's `sub`, and that's what the POC's policies use.
 
 ![Where the two names of an actor's role session come from: the gateway's code chooses the session name, and AWS takes sub from the signed JWT](diagrams/session-name.png)
 
@@ -173,7 +173,34 @@ Every `AssumeRoleWithWebIdentity` call carries a `RoleSessionName`. It's a requi
 
 So in IAM, the session name is the usual way to tell apart the people or workloads that share a role. For that to be safe, the caller that names the session has to be trusted to name it honestly.
 
-**What configures it.** Nothing. `substrateWebIdentity` has two fields, `roleArn` and `audiences` (see [the route](#the-signing-route)). The patch names the session from the identity `substrateEgress` found for the connection, which is the same identity it mints into the JWT's `sub`:
+**What configures it.** The route's `substrateWebIdentity.sessionName`, which the patch's second commit adds. It works the same way as stock AgentGateway's `assumeRole.sessionName`, which names `AssumeRole` sessions made with the gateway's own credentials. The value is either a fixed string or `{expression: ...}`, a CEL expression evaluated for each request. In a `substrateWebIdentity` expression, `jwt` holds the claims of the actor JWT the gateway exchanges at STS:
+
+```yaml
+substrateWebIdentity:
+  roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
+  audiences: [sts.amazonaws.com]
+  sessionName:
+    expression: 'jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID'
+```
+
+`scripts/72-gateway-config.sh web-identity` writes it from `SESSION_NAME` (a fixed name) or `SESSION_NAME_EXPR` (an expression):
+
+```bash
+SESSION_NAME_EXPR='jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID' scripts/72-gateway-config.sh web-identity
+```
+
+The actor JWT carries `sub` and an `actor.ate.dev` claim with the fields `atespace`, `actorName`, `actorUID`, and `node`. So these all work for `s3-signed-1` (the unit test in the patch checks each one):
+
+| `sessionName` | Session name | Notes |
+|---|---|---|
+| not set | `aws-fed.s3-signed-1` | the default, `<atespace>.<name>` |
+| `gateway` | `gateway` | every actor's session gets the same name; `${sub}` still keeps them apart |
+| `{expression: 'jwt.sub.replace("actor/", "").replace("/", ".")'}` | `aws-fed.s3-signed-1` | the default, built from `sub` |
+| `{expression: 'jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID'}` | `s3-signed-1@1234` | with the UID, so a recreated actor gets a different name |
+| `{expression: 'jwt.sub.regexReplaceAll("[^\\w+=,.@-]", ".")'}` | `actor.aws-fed.s3-signed-1` | replaces every character AWS doesn't allow |
+| `{expression: 'jwt.sub'}` | none: the request fails | `actor/aws-fed/s3-signed-1` contains `/` |
+
+A name AWS wouldn't accept is an error, not something the gateway quietly changes: an expression that produces one fails the request with the reason, before any call to STS. This matches `assumeRole.sessionName`. An expression can make any name acceptable itself with `replace` or `regexReplaceAll`. A fixed name isn't checked until STS rejects it, as with `assumeRole`. Only the default is changed into an acceptable name automatically:
 
 ```rust
 /// The role session name for an actor, `<atespace>.<name>`, as AWS allows it:
@@ -187,7 +214,24 @@ fn web_identity_session_name(atespace: &str, actor_name: &str) -> String {
 }
 ```
 
-The separator is `.` because a session name can't contain `/`, so it can't be the `sub` itself. Stock AgentGateway's `assumeRole` has a `sessionName` field, a fixed string or a CEL expression, but it applies to `AssumeRole` with the gateway's own credentials, and `substrateWebIdentity` doesn't read it. Making the name configurable would mean adding the same field to `substrateWebIdentity`. The patch doesn't do that.
+The default's separator is `.` because a session name can't contain `/`, so it can't be the `sub` itself. The gateway reads the claims without verifying the JWT: it just got the JWT from ate-api-server, and STS verifies it. When the name is an expression, the gateway mints the JWT before naming the session. The minter caches it, so the STS call exchanges the same JWT.
+
+**Run on the cluster** (2026-12-09, image `awsfed-86f0475d72`, after walkthrough step 9). With the expression above, `s3-signed-2` wrote under its own prefix as before, and its read of `s3-signed-1`'s object was denied. The denial names the session the expression built from the JWT, with the actor's UID:
+
+```
+{"put":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-2/named.txt","bytes":13}
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/s3-signed-2@c5435ab5-4e14-413f-a49f-09a143953241 is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/notes.txt" because no identity-based policy allows the s3:GetObject action
+```
+
+Access didn't change with the name, because the policy reads `${sub}`. With `SESSION_NAME_EXPR='jwt.sub'`, the actor's put got a 500, and the gateway logged why, without calling STS:
+
+```
+error="backend authentication failed: session name (expression \"jwt.sub\"): session name \"actor/aws-fed/s3-signed-2\" contains characters STS does not accept"
+```
+
+Without `sessionName`, the same read was denied for session `aws-fed.s3-signed-2`, as in walkthrough 9.9.
+
+Configuring the name doesn't make AWS check it. Whatever the expression produces is still the gateway's word (see below).
 
 Broker federation works the same way, in the broker's code (`broker/app.py`): it drops `actor/` from the JWT's `sub` and turns `/` into `.`, so both approaches produce the same names.
 
@@ -231,7 +275,7 @@ Broker federation works the same way, in the broker's code (`broker/app.py`): it
 
 ## What AgentGateway needs: stock v1.8.1 and the patch
 
-Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/0001-…`): one commit on its own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
+Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/`): two commits on their own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. The first (`0001-…`) makes changes 1 and 2 below. The second (`0002-…`) adds `sessionName` to change 1. Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
 
 | What gateway federation needs | Stock v1.8.1 | With the patch |
 |---|---|---|
@@ -246,7 +290,7 @@ The branch is checked out in a separate worktree, `~/rust/agentgateway-awsfed`, 
 **Change 1: `substrateWebIdentity`, per-actor credentials.** Stock `backendAuth: aws` signs with the gateway's own AWS credentials, from explicit keys or the default provider chain, optionally followed by `AssumeRole`. It has no `AssumeRoleWithWebIdentity`, and the signer can't tell which actor a request belongs to. The patch:
 
 - has `substrateEgress` put a JWT minter for the request's actor on the request. It uses the same ate-api-server client and JWT cache `substrateEgress` already uses for `replaceHeaders` (only the egress gateway may mint actor JWTs).
-- adds `substrateWebIdentity { roleArn, audiences }` to `backendAuth: aws`. The signer mints the actor's JWT (15 minutes), calls `AssumeRoleWithWebIdentity`, and caches the credentials per actor and role until a minute before they expire. It names the session `<atespace>.<actor>` in code, as the broker does ([how and why](#how-the-gateway-names-each-actors-session)).
+- adds `substrateWebIdentity { roleArn, audiences }` to `backendAuth: aws`. The signer mints the actor's JWT (15 minutes), calls `AssumeRoleWithWebIdentity`, and caches the credentials per actor and role until a minute before they expire. It names the session `<atespace>.<actor>`, as the broker does, unless `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([how and why](#how-the-gateway-names-each-actors-session)).
 
 **Change 2: sign the payload hash the SDK declared.** Stock AgentGateway buffers the whole body, up to `maxBufferSize` (2 MiB by default), and signs its SHA-256. It leaves the client's `x-amz-content-sha256` header in place, though. boto3 1.44's default upload declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` there, which doesn't match a signature over the body's hash. Uploads over 2 MiB would be refused outright. ([The table above](#the-request-before-and-after-the-gateway) shows what boto3 declares for each kind of request.) The patch reads `x-amz-content-sha256` and signs that value as is: a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. The body then streams through without buffering. Chunk-signed uploads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and similar) chain a signature per chunk from the client's key, so the gateway refuses them. OpenShell's supervisor handles the payload the same way.
 

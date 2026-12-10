@@ -7,7 +7,10 @@
 #                   (scripts/71-shared-session-role.sh)
 #   web-identity    gateway federation, walkthrough step 9: patched AgentGateway mints
 #                   each actor's JWT and signs with that actor's credentials from
-#                   AssumeRoleWithWebIdentity on the actor role
+#                   AssumeRoleWithWebIdentity on the actor role. The session is named
+#                   <atespace>.<name> unless SESSION_NAME (a fixed name) or
+#                   SESSION_NAME_EXPR (CEL; jwt holds the actor JWT's claims) is set:
+#                     SESSION_NAME_EXPR='jwt.sub.replace("actor/", "").replace("/", ".")'
 # The route matches the S3 hosts, keeps substrateEgress (actor authorization and
 # the egress policy still apply), removes the SDK's signature headers, and adds
 # backendAuth. Running kubectl ate install again puts the shipped configuration back.
@@ -48,8 +51,13 @@ case "${mode}" in
   web-identity)
     role_arn="$(stack_output "${FEDERATION_STACK}" ActorRoleArn)"
     [[ "${role_arn}" == arn:* ]] || die "no actor role; run scripts/50-aws-federation.sh"
+    [[ -z "${SESSION_NAME:-}" || -z "${SESSION_NAME_EXPR:-}" ]] || die "set SESSION_NAME or SESSION_NAME_EXPR, not both"
     auth="$(jq -nc --arg region "${AWS_REGION}" --arg role "${role_arn}" \
-      '{aws: {region: $region, serviceName: "s3", substrateWebIdentity: {roleArn: $role, audiences: ["sts.amazonaws.com"]}}}')"
+      --arg name "${SESSION_NAME:-}" --arg expr "${SESSION_NAME_EXPR:-}" '
+      {aws: {region: $region, serviceName: "s3", substrateWebIdentity: (
+        {roleArn: $role, audiences: ["sts.amazonaws.com"]}
+        + (if $name != "" then {sessionName: $name} elif $expr != "" then {sessionName: {expression: $expr}} else {} end)
+      )}}')"
     ;;
   *)
     die "usage: $0 off|shared-session|web-identity"
