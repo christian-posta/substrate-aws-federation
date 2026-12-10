@@ -684,8 +684,8 @@ scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
 ```
 
 ```
-==> Building localhost:5001/agentgateway:awsfed-86f0475d72 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
-localhost:5001/agentgateway:awsfed-86f0475d72@sha256:09b6697da95a64114171690fcc2d892f255271d9ee23cec798fcc3111351c7d6
+==> Building localhost:5001/agentgateway:awsfed-74acc2a214 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-74acc2a214@sha256:aa2f16097b1b992085f19d13e9558edbd09624aef897b99067a6a494fc9ce030
 ```
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
@@ -712,7 +712,7 @@ scripts/72-gateway-config.sh web-identity
 ```
 
 ```
-==> Validating with localhost:5001/agentgateway:awsfed-86f0475d72@sha256:09b6697da95a64114171690fcc2d892f255271d9ee23cec798fcc3111351c7d6
+==> Validating with localhost:5001/agentgateway:awsfed-74acc2a214@sha256:aa2f16097b1b992085f19d13e9558edbd09624aef897b99067a6a494fc9ce030
 Configuration is valid!
 
 ==> Applying atenet-egress-agentgateway-config (web-identity)

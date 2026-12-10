@@ -220,11 +220,11 @@ fn session_name_from(name: &str) -> String {
 
 The default's separator is `.` because a session name can't contain `/`, so it can't be the `sub` itself. The gateway reads the claims without verifying the JWT: it just got the JWT from ate-api-server, and STS verifies it. The gateway mints the JWT before naming the session. The minter caches it, so the STS call exchanges the same JWT.
 
-**Run on the cluster** (2026-12-09, image `awsfed-86f0475d72`, after walkthrough step 9). With the expression above, `s3-signed-2` wrote under its own prefix as before, and its read of `s3-signed-1`'s object was denied. The denial names the session the expression built from the JWT, with the actor's UID:
+**Run on the cluster** (2026-12-10, image `awsfed-74acc2a214`, `token.substrate`, after walkthrough step 9). With the expression above, `s3-signed-2` wrote under its own prefix as before, and its read of `s3-signed-1`'s object was denied. The denial names the session the expression built from the JWT, with the actor's UID:
 
 ```
 {"put":"s3://substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-2/named.txt","bytes":13}
-User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/s3-signed-2@c5435ab5-4e14-413f-a49f-09a143953241 is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/notes.txt" because no identity-based policy allows the s3:GetObject action
+User: arn:aws:sts::606469916935:assumed-role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev/s3-signed-2@b1828930-2521-4a0c-860b-5e8de831e4b1 is not authorized to perform: s3:GetObject on resource: "arn:aws:s3:::substrate-aws-fed-federation-databucket-v6zeoyhjlv99/actor/aws-fed/s3-signed-1/notes.txt" because no identity-based policy allows the s3:GetObject action
 ```
 
 Access didn't change with the name, because the policy reads `${sub}`. With `SESSION_NAME_EXPR='jwt.sub'`, the actor's put got a 500, and the gateway logged why, without calling STS:
@@ -359,6 +359,8 @@ Walkthrough step 9, run on 2026-12-07 on kind with Substrate v1.0.1 and the patc
 | A broker federation actor on the same gateway | keeps working (`/whoami` `aws-fed.s3-agent-1`) | |
 
 CloudTrail (9.15, captured 2026-12-09 on a rerun) shows one `AssumeRoleWithWebIdentity` per signed actor, `user=actor/aws-fed/s3-signed-1` with `session=aws-fed.s3-signed-1` and the same for `s3-signed-2`, from the cluster's egress address instead of the Lambda's. One exchange covered all of each actor's requests in the step, because the gateway caches the credentials.
+
+Step 9 passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures the route as `webIdentity` with `token.substrate`. CloudTrail again showed one exchange per actor, `session=aws-fed.s3-signed-1` at 22:20:57Z and `session=aws-fed.s3-signed-2` at 22:21:08Z.
 
 ## What doesn't work, and what's untested
 
