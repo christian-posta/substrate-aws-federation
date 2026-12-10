@@ -684,13 +684,13 @@ scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
 ```
 
 ```
-==> Building localhost:5001/agentgateway:awsfed-74acc2a214 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
-localhost:5001/agentgateway:awsfed-74acc2a214@sha256:aa2f16097b1b992085f19d13e9558edbd09624aef897b99067a6a494fc9ce030
+==> Building localhost:5001/agentgateway:awsfed-8e03973717 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-8e03973717@sha256:78d762c9c6e254abade8f77ca9706811243a3d54d8ac21ac66bbccc674c98c36
 ```
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
 
-- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)).
+- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)). `durationSeconds` sets the credentials' lifetime, one hour by default ([how the gateway holds them](gateway-federation.md#how-the-gateway-holds-each-actors-credentials)).
 - signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
 
 ### 9.2 Run it in the egress gateway and the router
@@ -712,7 +712,7 @@ scripts/72-gateway-config.sh web-identity
 ```
 
 ```
-==> Validating with localhost:5001/agentgateway:awsfed-74acc2a214@sha256:aa2f16097b1b992085f19d13e9558edbd09624aef897b99067a6a494fc9ce030
+==> Validating with localhost:5001/agentgateway:awsfed-8e03973717@sha256:78d762c9c6e254abade8f77ca9706811243a3d54d8ac21ac66bbccc674c98c36
 Configuration is valid!
 
 ==> Applying atenet-egress-agentgateway-config (web-identity)

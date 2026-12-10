@@ -277,6 +277,55 @@ Broker federation works the same way, in the broker's code (`broker/app.py`): it
 - **A policy keyed on the session name trusts the caller.** That would be a bucket policy that matches `aws:userid` against `AROAY2NDMRED6I3Z57I26:aws-fed.reporter-*`, or one that names `arn:aws:sts::…:assumed-role/…/aws-fed.s3-signed-1` as a principal. Either one trusts the egress gateway, or the broker in broker federation, to name sessions honestly. The gateway is already trusted to mint actor JWTs, so this adds no new party. But nothing on the AWS side checks the name against the JWT, and a bug in the naming code would grant one actor another actor's access.
 - **To make AWS check the name**, Substrate's JWT would need the `https://aws.amazon.com/role_session_name` claim, set to `<atespace>.<name>` when the JWT is minted. Then the name would be as trustworthy as `sub`. A trust policy can also constrain `sts:RoleSessionName`, for example to `aws-fed.*`, but it can't require the name to equal `sub`, because `sub` contains `/`. Neither is tested here.
 
+## How the gateway holds each actor's credentials
+
+> [!IMPORTANT]
+> The egress gateway keeps every active actor's AWS credentials in its own memory, and nowhere else. They're never written to disk or a Kubernetes Secret, and the actor never sees them. Anyone who can read the gateway's memory gets the credentials of every actor that recently called AWS, usable until they expire. The gateway can already mint any actor's JWT, so this doesn't add a party to trust, but `durationSeconds` limits how long a stolen copy works.
+
+What STS returns are temporary credentials: an access key ID, a secret key, and a session token. On each S3 request, the gateway uses the secret to compute the SigV4 signature, sets `Authorization`, `X-Amz-Date`, and `X-Amz-Security-Token`, and forwards the request.
+
+**Where they're kept.** In a bounded in-memory cache, one per route's `backendAuth` in each gateway replica. Replicas don't share entries, and a restart or configuration reload empties the cache. The AWS SDK's `Credentials` type keeps the secret and the session token in strings that are zeroed when freed, and leaves both out of its debug output. The signing library redacts `x-amz-security-token` in its trace logs. Each request signs with one `Credentials` value, so its key, secret, and token always come from the same set, even while a refresh replaces the cache entry.
+
+**What an entry is keyed by.** The role, the STS region, the session name, and who the token identifies. For `token.substrate` that's `actor/<atespace>/<name>#<uid>`: Substrate mints the same claims for an actor every time, so one exchange covers every JWT minted for the actor while the credentials last, and a recreated actor with the same name gets its own entry. For `token.request` it's the token's SHA-256, because two tokens with the same `sub` can carry claims that change the session, such as session tags.
+
+**How long they last.**
+
+| What | Lifetime | Set by |
+|---|---|---|
+| Credentials from STS | one hour, or `webIdentity.durationSeconds` (900 to the role's maximum) | STS default; the route |
+| Cache entry | until 60 seconds before the credentials expire | `ASSUMED_CREDENTIAL_REFRESH_BUFFER` |
+| Refresh | the first request in the 5 minutes before the entry expires exchanges again; the other requests keep using the cached credentials | `WEB_IDENTITY_REFRESH_WINDOW` (the patch's fourth commit; `assumeRole` keeps 5 seconds) |
+| Failed refresh | the cached credentials keep working until the entry expires; then the next request exchanges, and fails if STS still does | `ExpiringCache` |
+| Actor JWT for the exchange | 15 minutes, cached for 10 | `WEB_IDENTITY_JWT_SECONDS`, the minter's cache |
+
+So an active actor costs one `AssumeRoleWithWebIdentity` per credential lifetime per replica, and concurrent requests share it. An idle actor's entry expires and costs nothing. Walkthrough 9.15 shows one exchange per actor for the whole step.
+
+**At scale.** An entry is about 1 to 2 KB, mostly the session token, so memory isn't the limit. The cache holds 8,192 entries per route per replica (`ASSUME_ROLE_CACHE_CAPACITY`), and the actor JWT cache, shared with `replaceHeaders`, also holds 8,192. With more actors calling AWS within a credential lifetime through one replica, entries get evicted, and an evicted actor's next request waits for a mint and an exchange. STS throttles requests per account and region, so the steady load, active actors × replicas ÷ credential lifetime, and the burst after a restart, when every active actor exchanges again, are what to size for. The POC ran three actors; none of this has been measured.
+
+**Compared with OpenShell.** OpenShell (v0.1.9, from its source, as traced in `~/dev/code/discobox/projects/openshell/architecture/OPENSHELL-AWS-FEDERATION.md`) has no per-sandbox federation. Its gateway calls `AssumeRole` with its own identity or stored keys, once per provider, so every sandbox attached to a provider shares one role session and one session name.
+
+| | OpenShell | This POC's gateway |
+|---|---|---|
+| STS call | `AssumeRole`, the gateway's identity or stored keys | `AssumeRoleWithWebIdentity`, each actor's JWT |
+| Credentials per | provider, shared by its sandboxes | actor |
+| STS calls grow with | providers | active actors × replicas |
+| Stored | encrypted in the gateway's credential store, and in each supervisor's memory | only in the egress gateway's memory |
+| Who signs | the sandbox's supervisor; a shared pool member holds up to 256 sandboxes' keys | the egress gateway, for every active actor |
+| Lifetime | the profile's `max_lifetime_seconds`, 3600 upstream | `durationSeconds`, one hour by default |
+| Refresh | 5 minutes before expiry, ahead of use | by a request in the 5 minutes before the entry expires |
+
+**Run on the cluster** (2026-12-10, image `awsfed-8e03973717`, after walkthrough step 9). `DURATION_SECONDS=900 scripts/72-gateway-config.sh web-identity` set the lifetime, and `s3-signed-1` listed its prefix every 30 seconds for 16 minutes. All 32 requests succeeded. CloudTrail:
+
+```
+2026-12-10T23:15:02Z  durationSeconds=unset  expires=2026-12-11T00:15:02Z   step 9, the default
+2026-12-10T23:16:46Z  durationSeconds=900    expires=2026-12-10T23:31:46Z
+2026-12-10T23:29:32Z  durationSeconds=900    expires=2026-12-10T23:44:32Z   the refresh
+```
+
+The refresh came 766 seconds after the first exchange, 2 minutes 14 seconds before those credentials expired. With a 900-second lifetime the entry lives 840 seconds and the refresh window is a tenth of that, 84 seconds; with the default hour it's the full 5 minutes. `DURATION_SECONDS=899` was refused when the script validated the configuration, before anything changed, but the error doesn't say why: `data did not match any variant of untagged enum BackendAuthCompat`. Stock AgentGateway's `externalId` check fails the same way, because AWS backend auth is an untagged enum.
+
+The patch's fourth commit took two things from OpenShell: a configurable lifetime, and refreshing minutes ahead instead of seconds. OpenShell also fails a request if the credentials change between the lookup and the write. That can't happen here, because each request signs with the one `Credentials` value it looked up.
+
 ## Other token sources
 
 Only the JWT's source is specific to Substrate. Everything after that is the same for any JWT an IAM OIDC provider trusts: the `AssumeRoleWithWebIdentity` call, the session name, the credential cache, and SigV4 signing. So the patch's `webIdentity` takes the JWT from one of two sources:
@@ -317,7 +366,7 @@ AWS must trust the IdP itself, with an IAM OIDC provider for its issuer, and the
 
 ## What AgentGateway needs: stock v1.8.1 and the patch
 
-Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/`): three commits on their own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. The first (`0001-…`) makes changes 1 and 2 below. The second (`0002-…`) adds `sessionName` to change 1. The third (`0003-…`) renames change 1's `substrateWebIdentity` to `webIdentity` and adds the `token` source, so the same configuration works with a JWT that doesn't come from Substrate. Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
+Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/`): four commits on their own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. The first (`0001-…`) makes changes 1 and 2 below. The second (`0002-…`) adds `sessionName` to change 1. The third (`0003-…`) renames change 1's `substrateWebIdentity` to `webIdentity` and adds the `token` source, so the same configuration works with a JWT that doesn't come from Substrate. The fourth (`0004-…`) adds `durationSeconds` and refreshes credentials five minutes ahead ([How the gateway holds each actor's credentials](#how-the-gateway-holds-each-actors-credentials)). Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
 
 | What gateway federation needs | Stock v1.8.1 | With the patch |
 |---|---|---|
@@ -360,7 +409,7 @@ Walkthrough step 9, run on 2026-12-07 on kind with Substrate v1.0.1 and the patc
 
 CloudTrail (9.15, captured 2026-12-09 on a rerun) shows one `AssumeRoleWithWebIdentity` per signed actor, `user=actor/aws-fed/s3-signed-1` with `session=aws-fed.s3-signed-1` and the same for `s3-signed-2`, from the cluster's egress address instead of the Lambda's. One exchange covered all of each actor's requests in the step, because the gateway caches the credentials.
 
-Step 9 passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures the route as `webIdentity` with `token.substrate`. CloudTrail again showed one exchange per actor, `session=aws-fed.s3-signed-1` at 22:20:57Z and `session=aws-fed.s3-signed-2` at 22:21:08Z.
+Step 9 passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures the route as `webIdentity` with `token.substrate`. CloudTrail again showed one exchange per actor, `session=aws-fed.s3-signed-1` at 22:20:57Z and `session=aws-fed.s3-signed-2` at 22:21:08Z. It passed once more with `awsfed-8e03973717`, which adds `durationSeconds` and the earlier refresh.
 
 ## What doesn't work, and what's untested
 
@@ -412,4 +461,5 @@ See [gateway-federation-plan.md](gateway-federation-plan.md):
 - **Phase 3: a supported configuration surface.** It follows enterprise-kagent#974: a broad AWS signing policy over xDS for the S3 hosts, or a per-actor policy in the EgressPolicy.
 - **Phase 4: hardening.** Deny STS calls in the role policy, map the trust-policy failure, and write the comparison up.
 - **Upstream.** Propose the two AgentGateway changes as a PR on `main`.
+- **Sizing for many actors.** Make the credential and JWT cache sizes configurable, add metrics for cache hits, evictions, and STS calls, and measure STS load with thousands of actors ([why](#how-the-gateway-holds-each-actors-credentials)).
 - **A session name AWS checks.** Have Substrate put an `https://aws.amazon.com/role_session_name` claim in the actor JWT, so the name is vouched for like `sub` ([why](#how-the-gateway-names-each-actors-session)). It's a Substrate change, so it isn't in the plan yet.
