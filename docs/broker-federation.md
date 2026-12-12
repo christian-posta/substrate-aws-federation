@@ -1,6 +1,6 @@
 # Broker federation
 
-In broker federation, a small broker in AWS trades the actor's JWT for AWS credentials, and the actor's own SDK signs its S3 requests with them. It works with Substrate v1.0.1 and AgentGateway as released, and it's how this can be done today. Walkthrough steps 1 to 8 run it (`./walkthrough.sh broker`).
+In broker federation, a small broker in AWS trades the actor's JWT for AWS credentials, and the actor's own SDK signs its S3 requests with them. It works with Substrate v1.0.1 and AgentGateway as released, and it's how this can be done today. The [broker walkthrough](walkthrough-broker.md) runs it (`./walkthrough.sh broker`).
 
 The [README](../README.md) compares it with [gateway federation](gateway-federation.md), and [aws-concepts.md](aws-concepts.md) defines the AWS pieces it uses.
 
@@ -61,7 +61,7 @@ Authorization: eyJhbGciOiJSUzI1NiIs…
 
 The Pod Identity agent on the node passes that token to EKS Auth (`AssumeRoleForPodIdentity`) and returns the credentials in the same JSON shape.
 
-**In this POC**, the ActorTemplate sets (walkthrough step 2.1):
+**In this POC**, the ActorTemplate sets (broker walkthrough step 2.1):
 
 ```
 AWS_CONTAINER_CREDENTIALS_FULL_URI=https://dcegz25rbr4tp6ckrw6lduwgpu0wswxj.lambda-url.us-west-2.on.aws/
@@ -70,7 +70,7 @@ AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
 
 **Where the URL comes from.** It's the broker's public address. AWS makes it up when we deploy the broker, and we write it into two Substrate resources: the actor's template, so the SDK knows where to fetch credentials, and the actor's egress policy, so the gateway knows which requests get the JWT.
 
-![Where the broker URL comes from: the federation stack creates the broker's function URL and publishes it as BrokerUrl; scripts/60-deploy-actor.sh writes the full URL into the ActorTemplate, and walkthrough step 2.3 writes the host into each actor's EgressPolicy](diagrams/broker-url.png)
+![Where the broker URL comes from: the federation stack creates the broker's function URL and publishes it as BrokerUrl; scripts/60-deploy-actor.sh writes the full URL into the ActorTemplate, and broker walkthrough step 2.3 writes the host into each actor's EgressPolicy](diagrams/broker-url.png)
 
 1. **AWS creates the address.** `scripts/50-aws-federation.sh` deploys the federation stack, which includes the broker as a Lambda function with a function URL (`AWS::Lambda::Url` in `aws/federation.yaml.tmpl`). AWS generates the URL, random part included, and the stack publishes it as the output `BrokerUrl`:
 
@@ -90,7 +90,7 @@ AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
      value: placeholder
    ```
 
-3. **The EgressPolicy gets the host.** Walkthrough step 2.3 fills the host into `manifests/egress-policy.yaml.tmpl`. This rule makes the gateway terminate TLS for that host and replace `Authorization` with the actor's JWT:
+3. **The EgressPolicy gets the host.** Broker walkthrough step 2.3 fills the host into `manifests/egress-policy.yaml.tmpl`. This rule makes the gateway terminate TLS for that host and replace `Authorization` with the actor's JWT:
 
    ```yaml
    rules:
@@ -105,7 +105,7 @@ AWS_CONTAINER_AUTHORIZATION_TOKEN=placeholder
              expirationSeconds: 900
    ```
 
-The two must name the same host. If the template pointed at a host the policy doesn't name, the SDK's credential fetch would be refused at DNS, as any unlisted name is (walkthrough 5.2). A new federation stack gets a new URL: `./walkthrough.sh status` flags a template that points at another broker, `./walkthrough.sh up` recreates it, and step 2 recreates the egress policies. In your shell, `eval "$(scripts/env.sh)"` sets `$BROKER_URL` and `$BROKER_HOST`.
+The two must name the same host. If the template pointed at a host the policy doesn't name, the SDK's credential fetch would be refused at DNS, as any unlisted name is (broker walkthrough 5.2). A new federation stack gets a new URL: `./walkthrough.sh status` flags a template that points at another broker, `./walkthrough.sh up` recreates it, and step 2 recreates the egress policies. In your shell, `eval "$(scripts/env.sh)"` sets `$BROKER_URL` and `$BROKER_HOST`.
 
 This is the request boto3 sends, captured by running the actor image with the URL pointed at a local listener instead of the broker. `Host` is the listener's; the rest is as the SDK sends it:
 
@@ -161,5 +161,5 @@ The broker is `broker/app.py`, an 86-line Python Lambda function behind a public
 - **Who calls it:** the actor's SDK. The gateway sends nothing on its own: it is in the path of the SDK's request and only swaps the placeholder for the actor's JWT.
 - **What it does:** it reads the JWT from `Authorization` and calls `AssumeRoleWithWebIdentity` with it. It names the session after the JWT's `sub` (`actor/aws-fed/s3-agent-1` becomes `aws-fed.s3-agent-1`), because STS takes the name from the caller, and asks for one hour. [How the gateway names each actor's session](gateway-federation.md#how-the-gateway-names-each-actors-session) explains why AWS doesn't check that name. It returns the credentials, or STS's error as a 403. It decodes the JWT's claims only to name the session and to log. It doesn't verify them: STS does.
 - **When it's called:** when the SDK first needs credentials, then again once fewer than 15 minutes remain, so about every 45 minutes per actor. S3 calls never go through it.
-- **What it holds:** nothing worth stealing. `AssumeRoleWithWebIdentity` needs no AWS credentials, and the broker's own role only writes CloudWatch logs. The URL needs no authentication, because a caller gets credentials only with a JWT that STS accepts. Only the egress gateway can get one, and only for the actor whose connection it carries. Step 5 of the walkthrough tries a missing JWT, a forged one, and an actor from another atespace.
-- **What it doesn't solve:** the actor holds AWS credentials in memory for up to an hour, and they work wherever they're copied to. Step 7 of the walkthrough locks them to the egress address. [Gateway federation](gateway-federation.md) removes them from the actor.
+- **What it holds:** nothing worth stealing. `AssumeRoleWithWebIdentity` needs no AWS credentials, and the broker's own role only writes CloudWatch logs. The URL needs no authentication, because a caller gets credentials only with a JWT that STS accepts. Only the egress gateway can get one, and only for the actor whose connection it carries. Step 5 of the broker walkthrough tries a missing JWT, a forged one, and an actor from another atespace.
+- **What it doesn't solve:** the actor holds AWS credentials in memory for up to an hour, and they work wherever they're copied to. Step 7 of the broker walkthrough locks them to the egress address. [Gateway federation](gateway-federation.md) removes them from the actor.

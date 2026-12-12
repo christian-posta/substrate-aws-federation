@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # One entry point for the POC: manage it, and walk through actor → AWS federation one command at a time.
 #
-#   ./walkthrough.sh [STEPS] [--yes [--all]] [--no-setup] [--list]   the walkthrough (the default)
+#   ./walkthrough.sh broker|gateway [STEPS] [--yes [--all]] [--no-setup] [--list]   a walkthrough
+#     broker      broker federation (docs/walkthrough-broker.md): steps 1 to 8
+#     gateway     gateway federation (docs/walkthrough-gateway.md): steps 1 to 6
+#                 Both start with "Before you start" (./walkthrough.sh up, then reset) and step 1, the trust
+#                 (docs/walkthrough.md).
 #     STEPS       3 (only step 3), 3- (step 3 to the end), 2-4, or a list: 1,6. Default: all.
-#                 broker: steps 1-8, broker federation. gateway: step 9, gateway federation.
-#                 "Before you start" (./walkthrough.sh up, then reset) runs first, unless --no-setup.
-#     --list      print the steps and exit
+#     --list      print the walkthrough's steps and exit
 #     --yes       don't stop at prompts: run the quick commands, skip the long ones (marked ⏱) and CloudShell's
 #     --all       with --yes: run the long ones too
 #     --no-setup  skip "Before you start"
@@ -23,14 +25,15 @@
 #   ./walkthrough.sh logs gateway|broker|signing [MIN]   broker calls in the egress gateway's log, the broker's own
 #                                   log, or the S3 requests the gateway signed, for the last MIN minutes (default 15)
 #   ./walkthrough.sh trail [MIN]    AssumeRoleWithWebIdentity in CloudTrail for the last MIN minutes (default 60)
-#   ./walkthrough.sh check-doc      check that docs/walkthrough.md has every command, word for word, under its number
+#   ./walkthrough.sh check-doc      check that the walkthrough docs have every command, word for word, under its number
 #
 # Laptop commands run from this directory, exactly as shown. To paste them into your own shell (bash or zsh), first
 # run: eval "$(scripts/env.sh)". Commands under "[in CloudShell]" are for AWS CloudShell; the script only shows them.
 set -uo pipefail
 cd "$(dirname "$0")"
 
-TITLES=(
+# Steps 0 ("Before you start") and 1 are shared, and documented in docs/walkthrough.md.
+BROKER_TITLES=(
 	"Before you start"
 	"The trust: AWS trusts Substrate's actor JWT issuer"
 	"Two actors from one template, each with an egress policy"
@@ -40,20 +43,39 @@ TITLES=(
 	"Credentials across suspend, resume, and expiry"
 	"Lock the credentials to the egress address"
 	"What AWS saw: the broker log and CloudTrail"
-	"Gateway federation: the egress gateway signs with each actor's own web identity"
+)
+GATEWAY_TITLES=(
+	"${BROKER_TITLES[0]}"
+	"${BROKER_TITLES[1]}"
+	"Patch the egress gateway to sign with each actor's web identity"
+	"Actors with placeholder keys, signed by the gateway"
+	"What gateway federation can't do, and suspend and resume"
+	"What the gateway and AWS saw"
 	"Optional experiment: stock AgentGateway signs with one shared session"
 )
-LAST=$((${#TITLES[@]} - 1))
+doc_for() { if [ "$1" -le 1 ]; then echo docs/walkthrough.md; else echo "docs/walkthrough-$WALK.md"; fi; }
 
 if [ -t 1 ]; then B=$'\033[1m' D=$'\033[2m' Y=$'\033[33m' C=$'\033[36m' G=$'\033[32m' R=$'\033[31m' O=$'\033[0m'; else B= D= Y= C= G= R= O=; fi
 W=$(($(tput cols 2>/dev/null || echo 110) - 8)); [ "$W" -gt 112 ] && W=112
 die() { echo "$*" >&2; exit 1; }
 
 usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
+list_steps() { # list_steps broker|gateway
+	local i
+	echo "./walkthrough.sh $1"
+	if [ "$1" = broker ]; then set -- "${BROKER_TITLES[@]}"; else set -- "${GATEWAY_TITLES[@]}"; fi
+	for ((i = 0; $# > 0; i++)); do printf '  %s  %s\n' "$i" "$1"; shift; done
+}
 for a in "$@"; do
 	case "$a" in
 	-h | --help) usage; exit 0 ;;
-	--list) for i in "${!TITLES[@]}"; do printf '  %s  %s\n' "$i" "${TITLES[$i]}"; done; exit 0 ;;
+	--list)
+		case " $* " in
+		*" broker "*) list_steps broker ;;
+		*" gateway "*) list_steps gateway ;;
+		*) list_steps broker; echo; list_steps gateway ;;
+		esac
+		exit 0 ;;
 	esac
 done
 
@@ -61,25 +83,31 @@ done
 DUMP=false
 case "${1:-}" in
 check-doc)
-	"$0" __dump | python3 -I -c '
+	{ "$0" __dump broker; "$0" __dump gateway; } | python3 -I -c '
 import base64, re, sys
-doc = open("docs/walkthrough.md").read()
-sections = {m[1]: m[2] for m in re.finditer(r"^### (\d+\.\d+) [^\n]*\n(.*?)(?=^#{2,3} |\Z)", doc, re.M | re.S)}
+docs = ["docs/walkthrough.md", "docs/walkthrough-broker.md", "docs/walkthrough-gateway.md"]
+sections = {}
+for doc in docs:
+    text = open(doc).read()
+    sections[doc] = {m[1]: m[2] for m in re.finditer(r"^### (\d+\.\d+) [^\n]*\n(.*?)(?=^#{2,3} |\Z)", text, re.M | re.S)}
 bad, seen = 0, set()
 for line in sys.stdin:
-    num, b64 = line.rstrip("\n").split("\t")
+    doc, num, b64 = line.rstrip("\n").split("\t")
+    if (doc, num) in seen:
+        continue  # steps 0 and 1 are in both walkthroughs
+    seen.add((doc, num))
     cmd = base64.b64decode(b64).decode()
-    seen.add(num)
-    if num not in sections:
-        print("✗ %s: no \"### %s\" heading in docs/walkthrough.md" % (num, num)); bad += 1
-    elif cmd not in sections[num]:
-        print("✗ %s: the command differs from the script\n%s" % (num, "\n".join("    " + l for l in cmd.splitlines()))); bad += 1
-for num in sorted(set(sections) - seen, key=lambda n: [int(x) for x in n.split(".")]):
-    print("✗ %s: in the doc, not in the script" % num); bad += 1
-print("%d commands checked, %s" % (len(seen), "all match" if not bad else "%d problems" % bad))
+    if num not in sections[doc]:
+        print("✗ %s %s: no \"### %s\" heading" % (doc, num, num)); bad += 1
+    elif cmd not in sections[doc][num]:
+        print("✗ %s %s: the command differs from the script\n%s" % (doc, num, "\n".join("    " + l for l in cmd.splitlines()))); bad += 1
+for doc in docs:
+    for num in sorted(set(sections[doc]) - {n for d, n in seen if d == doc}, key=lambda n: [int(x) for x in n.split(".")]):
+        print("✗ %s %s: in the doc, not in the script" % (doc, num)); bad += 1
+print("%d commands checked in %d docs, %s" % (len(seen), len(docs), "all match" if not bad else "%d problems" % bad))
 sys.exit(1 if bad else 0)'
 	exit ;;
-__dump) DUMP=true ;;
+__dump) DUMP=true DUMP_WALK=${2:?} ;;
 esac
 
 # ---- settings ---------------------------------------------------------------------------------------------------
@@ -169,7 +197,7 @@ status() {
 		v=$(agw_image)
 		case "$v" in
 		"$AGW_IMAGE") ok "AgentGateway" "${v%%@*} (scripts/70-agentgateway.sh)" ;;
-		*/agentgateway:awsfed-*) ok "AgentGateway" "${v%%@*}, with patches/ (step 9)" ;;
+		*/agentgateway:awsfed-*) ok "AgentGateway" "${v%%@*}, with patches/ (gateway walkthrough, step 2)" ;;
 		*) no "AgentGateway" "${v%%@*}, want ${AGW_IMAGE%%@*} (scripts/70-agentgateway.sh)"; NEED_AGW=true ;;
 		esac
 		info "S3 signing route" "$(signing_mode) (scripts/72-gateway-config.sh; reset turns it off)"
@@ -203,7 +231,7 @@ status() {
 			no "ActorTemplate s3-agent" "points at another broker"; NEED_DEPLOY=true NEED_REPLACE=true
 		else ok "ActorTemplate s3-agent" "golden snapshot $tag"; fi
 		tag=$(ate get actor-template s3-agent-signed -a "$ATESPACE" -o json 2>/dev/null | jq -r '.status.goldenSnapshotStatus.goldenTag.name // empty')
-		if [ -n "$tag" ]; then info "ActorTemplate s3-agent-signed" "golden snapshot $tag"; else info "ActorTemplate s3-agent-signed" "not created (step 9 creates it)"; fi
+		if [ -n "$tag" ]; then info "ActorTemplate s3-agent-signed" "golden snapshot $tag"; else info "ActorTemplate s3-agent-signed" "not created (gateway walkthrough step 3 creates it)"; fi
 		actors=$( { actor_names "$ATESPACE"; actor_names "$OTHER" | sed "s|^|$OTHER/|"; } | tr '\n' ' ')
 		info "actors" "${actors:-none}${actors:+(reset deletes them)}"
 		p=$(proxy_list | tr '\n' ' ')
@@ -409,19 +437,21 @@ trail) shift; trail "$@"; exit ;;
 esac
 
 # ================================================================================================ walkthrough
-YES=false ALL=false SETUP=true SPEC=""
-$DUMP && { set -- --yes --all --no-setup; }
+YES=false ALL=false SETUP=true SPEC="" WALK=""
+$DUMP && { set -- "$DUMP_WALK" --yes --all --no-setup; }
 for a in "$@"; do
 	case "$a" in
 	--yes | -y) YES=true ;;
 	--all) ALL=true ;;
 	--no-setup) SETUP=false ;;
 	[0-9]*) SPEC=$a ;;
-	broker) SPEC=1-8 ;;
-	gateway) SPEC=9 ;;
+	broker | gateway) WALK=$a ;;
 	*) die "unknown argument $a (see --help)" ;;
 	esac
 done
+[ -n "$WALK" ] || die "Which walkthrough? ./walkthrough.sh broker (broker federation) or ./walkthrough.sh gateway (gateway federation). See --help."
+if [ "$WALK" = broker ]; then TITLES=("${BROKER_TITLES[@]}"); else TITLES=("${GATEWAY_TITLES[@]}"); fi
+LAST=$((${#TITLES[@]} - 1))
 SEL=()
 IFS=, read -r -a parts <<<"${SPEC:-1-}"
 for part in "${parts[@]}"; do
@@ -431,6 +461,8 @@ for part in "${parts[@]}"; do
 	esac
 done
 want() { [ -n "${SEL[$1]:-}" ]; }
+broker() { [ "$WALK" = broker ] && want "$1"; }
+gateway() { [ "$WALK" = gateway ] && want "$1"; }
 trap 'printf "\n"' INT # Ctrl-C stops the command that's running, not the walkthrough
 SKIPPED=()
 wrap() { fold -s -w "$W" | sed "s/^/${1:-}/"; }
@@ -466,7 +498,7 @@ N=0
 run() {
 	local title=$1 cmd=$2 look=${3:-} long=${4:-} where=${5:-} rc
 	N=$((N + 1))
-	$DUMP && { printf '%s.%s\t%s\n' "$CUR" "$N" "$(printf '%s' "$cmd" | base64 | tr -d '\n')"; return 0; }
+	$DUMP && { printf '%s\t%s.%s\t%s\n' "$(doc_for "$CUR")" "$CUR" "$N" "$(printf '%s' "$cmd" | base64 | tr -d '\n')"; return 0; }
 	printf '\n %s%s.%s  %s%s%s\n' "$B" "$CUR" "$N" "$title" "${long:+  ${Y}⏱ $long}" "$O"
 	[ "$where" = cloudshell ] && printf '      %s[in CloudShell]%s\n' "$Y" "$O"
 	sed "s/^/      ${C}\$ /;2,\$s/\\\$ /  /;s/\$/${O}/" <<<"$cmd"
@@ -493,7 +525,7 @@ step() {
 	printf '\n\n%s━━ %s %s%s\n' "$B" "$t" "$(printf '━%.0s' $(seq 1 $((W - ${#t}))))" "$O"
 	echo "$2" | wrap " "
 	local ref="Step $1"; [ "$1" = 0 ] && ref="Before you start"
-	printf ' %sMore: docs/walkthrough.md → "%s"%s\n' "$D" "$ref" "$O"
+	printf ' %sMore: %s → "%s"%s\n' "$D" "$(doc_for "$1")" "$ref" "$O"
 }
 console() { # console "Where|What" lines: where to look in the AWS console
 	$DUMP && return 0
@@ -517,7 +549,7 @@ if $SETUP; then
 	$DUMP || load_env
 fi
 
-# ================================================================================================ Step 1
+# ================================================================================================ Step 1, both walkthroughs
 if want 1; then
 	step 1 "AWS trusts one thing about the cluster: the issuer of its actor JWTs. ate-idp-server publishes the issuer's discovery document and key set; a CloudFront copy makes them public. An IAM OIDC provider names that issuer, and one IAM role trusts it for any actor in atespace aws-fed. Nothing in AWS can reach the cluster."
 	run "The issuer's discovery document, from CloudFront" \
@@ -541,13 +573,13 @@ EOF
 	run "What the role allows: one prefix per actor" \
 		"aws iam get-role-policy --role-name \"\$ROLE_NAME\" --policy-name own-prefix --query 'PolicyDocument.Statement[].{sid:Sid,action:Action,resource:Resource,condition:Condition}'" \
 		"…/\${<host>:sub}/*: AWS fills in the JWT's sub, so every actor shares the role and each reaches only actor/aws-fed/<its name>/
-no IpAddress condition yet (step 7 adds it)"
+no IpAddress condition yet (broker step 7 adds it)"
 	console "IAM → Identity providers → <host>.cloudfront.net|The audience sts.amazonaws.com
 IAM → Roles → substrate-aws-fed-federation-ActorRole-…|Trust relationships (the sub condition) and Permissions (own-prefix)"
 fi
 
-# ================================================================================================ Step 2
-if want 2; then
+# ================================================================================================ Broker step 2
+if broker 2; then
 	step 2 "Both actors come from the s3-agent template: the same image (Python and boto3, no credential code) and the same environment. Each actor gets its own egress policy. Its https rule makes the egress gateway terminate TLS for the broker and put an actor JWT in Authorization; its tlsPassthrough rule lets S3 and STS traffic through untouched, because the SDK signs those requests itself."
 	run "What the template tells the AWS SDK" \
 		"ate get actor-template s3-agent -a aws-fed -o json | jq -c '.. | objects | select(has(\"env\")) | .env[]'" \
@@ -579,8 +611,8 @@ kubectl ate proxy actor, in the background until reset. The first request resume
 		"ACTOR_STATE_RUNNING, each on an s3-agent worker pod"
 fi
 
-# ================================================================================================ Step 3
-if want 3; then
+# ================================================================================================ Broker step 3
+if broker 3; then
 	step 3 "Each actor calls STS and S3 with the AWS SDK. The SDK fetched credentials from the broker through the egress gateway, which put that actor's JWT on the request. The broker exchanged the JWT with STS (AssumeRoleWithWebIdentity). Same role for both actors; the JWT's sub makes the difference."
 	cmd X <<'EOF'
 curl -s localhost:18081/whoami | jq -r .Arn
@@ -607,8 +639,8 @@ EOF
 same role, different sub: \${<host>:sub} resolves to s3-agent-2's prefix"
 fi
 
-# ================================================================================================ Step 4
-if want 4; then
+# ================================================================================================ Broker step 4
+if broker 4; then
 	step 4 "The SDK holds temporary AWS credentials in the actor's memory. It never held the JWT: the egress gateway added it on the way out. Three records show the exchange: the gateway's log, the broker's log, and CloudTrail (step 8)."
 	run "What the SDK holds" "curl -s localhost:18081/creds | jq" \
 		"method: container-role (AWS_CONTAINER_CREDENTIALS_FULL_URI) · accessKeyId: ASIA…, a role session · expiration: an hour from the first call"
@@ -625,8 +657,8 @@ the broker's own role only writes logs"
 Lambda → Functions → substrate-aws-fed-federation-Broker-…|Configuration → Function URL: auth type NONE"
 fi
 
-# ================================================================================================ Step 5
-if want 5; then
+# ================================================================================================ Broker step 5
+if broker 5; then
 	step 5 "The broker URL is public, so it can't be what keeps credentials safe. Three things do: the issuer's key (only the egress gateway can mint a JWT that verifies), the egress policy (no rule, no route to the broker), and the role's trust policy (only atespace aws-fed). Try each."
 	cmd X <<'EOF'
 curl -s "$BROKER_URL" | jq -c
@@ -665,8 +697,8 @@ nothing from s3-agent-3"
 		"403  aws-fed-other/intruder-1, three times. No line for s3-agent-3: it never got a connection out."
 fi
 
-# ================================================================================================ Step 6
-if want 6; then
+# ================================================================================================ Broker step 6
+if broker 6; then
 	step 6 "The credentials live in the actor's process memory, so a memory snapshot keeps them: a resumed actor carries on with the same key, without asking the broker. When they near expiry, the SDK asks again, and the gateway mints a fresh JWT for that request."
 	cmd X <<'EOF'
 curl -s localhost:18081/creds | jq -r .accessKeyId
@@ -694,8 +726,8 @@ EOF
 the same happens when an actor resumes after its credentials have run out" "up to 45 min"
 fi
 
-# ================================================================================================ Step 7
-if want 7; then
+# ================================================================================================ Broker step 7
+if broker 7; then
 	step 7 "Credentials that leave the actor work anywhere until they expire. The role can require that S3 requests come from the egress address, with aws:SourceIp. On kind, that's your laptop's public address. To try the credentials from somewhere else, open AWS CloudShell in $AWS_REGION: it has its own address."
 	cmd X <<'EOF'
 curl -s 'localhost:18081/creds?reveal=true' | jq -r '"export AWS_ACCESS_KEY_ID=\(.accessKeyId) AWS_SECRET_ACCESS_KEY=\(.secretAccessKey) AWS_SESSION_TOKEN=\(.sessionToken)"'
@@ -733,8 +765,8 @@ the condition is checked on every request, so the credentials didn't have to cha
 IAM → Roles → substrate-aws-fed-federation-ActorRole-… → own-prefix|The IpAddress condition while the lock is on"
 fi
 
-# ================================================================================================ Step 8
-if want 8; then
+# ================================================================================================ Broker step 8
+if broker 8; then
 	step 8 "The broker logs each exchange with the JWT's sub and the actor's UID. CloudTrail is AWS's own record of each AssumeRoleWithWebIdentity: the subject, the OIDC provider, the session, and the key it issued. It is 5–15 minutes behind."
 	run "The broker, last hour" "./walkthrough.sh logs broker 60" \
 		"issued for s3-agent-1 and s3-agent-2 · denied for the forged token and intruder-1 · a second issued for s3-agent-1 if 6.4 ran"
@@ -746,9 +778,9 @@ from=: the broker's address (Lambda), not the cluster's"
 fi
 
 
-# ================================================================================================ Step 9
-if want 9; then
-	step 9 "Steps 1 to 8 are broker federation: the actor's SDK fetches AWS credentials from the broker and signs its own requests, so the actor holds them for up to an hour. This step is gateway federation (docs/gateway-federation.md): the actor gets placeholder keys, and the egress gateway, running AgentGateway with this POC's patch, mints each actor's JWT, exchanges it at STS AssumeRoleWithWebIdentity, and signs the actor's S3 requests with that actor's own credentials. It needs only what 'Before you start' sets up, so ./walkthrough.sh gateway runs it on its own."
+# ================================================================================================ Gateway step 2
+if gateway 2; then
+	step 2 "In gateway federation (docs/gateway-federation.md), the actor gets placeholder keys, and the egress gateway, running AgentGateway with this POC's patch, mints each actor's JWT, exchanges it at STS AssumeRoleWithWebIdentity, and signs the actor's S3 requests with that actor's own credentials. This step builds the patched AgentGateway, runs it in the egress gateway and the router, and adds the S3 signing route: a role, token.substrate, no keys."
 	run "Build AgentGateway with the patches" "scripts/73-build-agentgateway.sh | tee .state/agw-image.txt" \
 		"Finished \`quick-release\` profile, then localhost:5001/agentgateway:awsfed-<commit>@sha256:…
 needs an AgentGateway checkout with patches/ applied (AGW_SRC; see the script's header)" "≈5 min, ≈25 the first time"
@@ -766,6 +798,11 @@ EOF
 		"the route in AgentGateway's config file (ConfigMap atenet-egress-agentgateway-config), TLS settings left out:
 the S3 hosts · substrateEgress (actor, egress policy, JWT minter) · removes the SDK's signature headers
 backendAuth.aws.webIdentity: the actor role's ARN, token.substrate with audience sts.amazonaws.com. No keys."
+fi
+
+# ================================================================================================ Gateway step 3
+if gateway 3; then
+	step 3 "Actors from the s3-agent-signed template get placeholder keys and an https egress rule for S3. Their SDK signs with the placeholders; the gateway removes that signature and signs with credentials for the actor's own identity. A second actor can't reach the first's prefix, and large and multipart uploads stream through."
 	run "A template with placeholder keys" "TEMPLATE=s3-agent-signed scripts/60-deploy-actor.sh" \
 		"Creating ActorTemplate s3-agent-signed, then its golden snapshot (about a minute), or \"already exists\""
 	cmd X <<'EOF'
@@ -801,13 +838,18 @@ curl -s -X POST localhost:18086/list -d '{"prefix":"actor/aws-fed/s3-signed-1/"}
 EOF
 	run "A second signed actor reaches for the first's prefix" "$X" \
 		"its own put succeeds · AccessDenied · …:assumed-role/…ActorRole…/aws-fed.s3-signed-2 is not authorized to perform: s3:ListBucket
-the session is named after the actor whose connection the gateway carried, exactly as with the broker (3.3)"
+the session is named after the actor whose connection the gateway carried, exactly as with the broker (broker step 3.3)"
 	cmd X <<'EOF'
 curl -s -X POST localhost:18085/put -d '{"key":"actor/aws-fed/s3-signed-1/big.bin","size":5242880}' | jq -c
 curl -s -X POST localhost:18085/multipart -d '{"key":"actor/aws-fed/s3-signed-1/multi.bin"}' | jq -c
 EOF
 	run "Large and multipart uploads" "$X" \
 		"bytes 5242880 · parts 2, partSize 5242880: the patched gateway signs the payload hash the SDK declared instead of buffering the body"
+fi
+
+# ================================================================================================ Gateway step 4
+if gateway 4; then
+	step 4 "What gateway federation can't do: a presigned URL needs the secret in the client. An actor without an S3 egress rule can't reach S3, and no signed actor can reach STS. Then suspend and resume: there is nothing to carry over, because the actor holds no AWS credentials."
 	run "What gateway federation can't do: a presigned URL" \
 		"curl -s -X POST localhost:18085/presign -d '{\"key\":\"actor/aws-fed/s3-signed-1/notes.txt\"}' | jq -c" \
 		"status 400, InvalidArgument: Only one auth mechanism allowed. The URL carries the placeholder's signature, and the gateway adds its own."
@@ -827,18 +869,23 @@ ate get actor s3-signed-1 -a aws-fed
 EOF
 	run "Suspend and resume: nothing to carry over" "$X" \
 		"ACTOR_STATE_SUSPENDED · the listing (the request resumed it) · ACTOR_STATE_RUNNING
-the snapshot holds no AWS credentials; the gateway's cache has them, per actor, until a minute before they expire"
+the snapshot holds no AWS credentials; the gateway's cache has them, per actor, and refreshes them up to five minutes before they expire"
+fi
+
+# ================================================================================================ Gateway step 5
+if gateway 5; then
+	step 5 "The gateway terminated TLS for S3, so it logs every S3 request it signed with the actor it came from. CloudTrail shows one AssumeRoleWithWebIdentity per actor, made by the gateway from the cluster's address. CloudTrail is 5–15 minutes behind."
 	run "The requests the gateway signed" "./walkthrough.sh logs signing 30" \
-		"200s for each actor's own prefix · 403 for s3-signed-2 reaching into s3-signed-1's · 400 for the presigned URL"
+		"200s for each actor's own prefix · 403s for s3-signed-2 reaching into s3-signed-1's (3.5) · 400 for the presigned URL (4.1)"
 	run "AssumeRoleWithWebIdentity in CloudTrail, last hour" "./walkthrough.sh trail 60" \
 		"session=aws-fed.s3-signed-1 and aws-fed.s3-signed-2, user=actor/aws-fed/<name>: one exchange per actor, by the gateway
 from=: your public address (the cluster's egress) for these, the Lambda's for the broker's exchanges"
 	console "CloudTrail → Event history|Event name = AssumeRoleWithWebIdentity: the gateway's exchanges carry the same userIdentity (the actor's sub) as the broker's, from the cluster's address"
 fi
 
-# ================================================================================================ Step 10
-if want 10; then
-	step 10 "Optional, after step 9: what released AgentGateway can do without the patch. Stock v1.8.1 has no web identity, so this step gives it one hour of credentials for a test role, and it signs every actor's requests with that one shared session: AWS can't tell the actors apart. It shows whether stock AgentGateway's signing works with the SDK's payload hashes. It uses step 9's s3-signed-1, and the last command puts gateway federation back."
+# ================================================================================================ Gateway step 6
+if gateway 6; then
+	step 6 "Optional, after step 3: what released AgentGateway can do without the patch. Stock v1.8.1 has no web identity, so this step gives it one hour of credentials for a test role, and it signs every actor's requests with that one shared session: AWS can't tell the actors apart. It shows whether stock AgentGateway's signing works with the SDK's payload hashes. It uses step 3's s3-signed-1, and the last command puts gateway federation back."
 	run "Stock AgentGateway in the egress gateway" "scripts/70-agentgateway.sh" \
 		"agentgateway:v1.8.1 on atenet-egress and atenet-router (Substrate v1.0.1 ships v1.7.0; reinstalling puts that back)"
 	run "A test role for the gateway" "scripts/71-shared-session-role.sh" \

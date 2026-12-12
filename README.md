@@ -2,7 +2,7 @@
 
 An Agent Substrate Actor calls S3 with credentials AWS issued to that Actor's own identity. AWS verifies a JWT that Substrate minted for the Actor, through an IAM OIDC provider that trusts Substrate's issuer. Substrate runs on a local kind cluster; nothing in AWS can reach the cluster.
 
-A [3½-minute video](demo/gateway-federation.mp4) shows gateway federation running end to end: walkthrough step 9, recorded live.
+A [3½-minute video](demo/gateway-federation.mp4) shows gateway federation running end to end, recorded live from the gateway walkthrough (its steps were numbered 9.x then).
 
 The POC shows two ways to do it, named after where the AWS token exchange happens:
 
@@ -14,13 +14,13 @@ The POC shows two ways to do it, named after where the AWS token exchange happen
 | What AWS sees per actor | its own session, with the JWT's `sub`; the broker names it `aws-fed.s3-agent-1` | the same; the gateway names it `aws-fed.s3-signed-1` |
 | What it needs | Substrate v1.0.1 and AgentGateway as released | an AgentGateway patch (`patches/`) |
 | Explained in | [docs/broker-federation.md](docs/broker-federation.md) | [docs/gateway-federation.md](docs/gateway-federation.md) |
-| Walkthrough | steps 1 to 8: `./walkthrough.sh broker` | step 9: `./walkthrough.sh gateway` |
+| Walkthrough | [docs/walkthrough-broker.md](docs/walkthrough-broker.md): `./walkthrough.sh broker` | [docs/walkthrough-gateway.md](docs/walkthrough-gateway.md): `./walkthrough.sh gateway` |
 
 Broker federation is how it can be done today. Gateway federation is the alternative this POC proves out: the actor never holds anything worth copying. Both use the same issuer, OIDC provider, role, and per-actor prefixes, and both can run side by side on the same gateway.
 
 New to IAM federation? [docs/aws-concepts.md](docs/aws-concepts.md) explains the AWS pieces this POC uses, such as OIDC providers, `AssumeRoleWithWebIdentity`, SigV4, and CloudTrail, with real values from the walkthrough.
 
-`./walkthrough.sh` sets the POC up and walks through it one command at a time (see "Run it"). [docs/walkthrough.md](docs/walkthrough.md) has every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation.
+`./walkthrough.sh broker` and `./walkthrough.sh gateway` set the POC up and walk through one approach, one command at a time (see "Run it"). Both start with [docs/walkthrough.md](docs/walkthrough.md): the setup and the trust both approaches use. [docs/walkthrough-broker.md](docs/walkthrough-broker.md) and [docs/walkthrough-gateway.md](docs/walkthrough-gateway.md) have every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation.
 
 ## Broker federation
 
@@ -48,7 +48,7 @@ There's no broker. The egress gateway, running AgentGateway with this POC's patc
 4. The gateway mints the actor's JWT and passes it to STS `AssumeRoleWithWebIdentity`, which checks it exactly as for the broker and returns credentials for that actor, for one hour by default. The gateway names the session `<atespace>.<name>`, or as the route's `sessionName` says, and AWS doesn't check the name ([details](docs/gateway-federation.md#how-the-gateway-names-each-actors-session)). It caches the credentials per actor.
 5. The gateway signs the request with them and sends it to S3, where the same `${sub}` policy limits the actor to its own prefix.
 
-The actor never holds anything worth copying, and the gateway logs every S3 request with the actor that made it. It doesn't work on stock AgentGateway 1.8.1: it needs [two changes in AgentGateway](docs/gateway-federation.md#what-agentgateway-needs-stock-v181-and-the-patch), in this POC's patch, plus a hand-edited gateway configuration. Presigned URLs stop working. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in detail: the actor's template and policy, an S3 request captured before and after the gateway, the signing route, what the patch changes, and what we proved. Walkthrough step 9 runs it (`./walkthrough.sh gateway`). Step 10 is an optional experiment with stock AgentGateway.
+The actor never holds anything worth copying, and the gateway logs every S3 request with the actor that made it. It doesn't work on stock AgentGateway 1.8.1: it needs [two changes in AgentGateway](docs/gateway-federation.md#what-agentgateway-needs-stock-v181-and-the-patch), in this POC's patch, plus a hand-edited gateway configuration. Presigned URLs stop working. [docs/gateway-federation.md](docs/gateway-federation.md) explains it in detail: the actor's template and policy, an S3 request captured before and after the gateway, the signing route, what the patch changes, and what we proved. The [gateway walkthrough](docs/walkthrough-gateway.md) runs it (`./walkthrough.sh gateway`). Its step 6 is an optional experiment with stock AgentGateway.
 
 ## Run it
 
@@ -60,17 +60,17 @@ One script manages the POC and walks through it:
 |---|---|
 | `./walkthrough.sh status` | what is deployed and running, and what is missing |
 | `./walkthrough.sh up` | create whatever is missing, then status (about 20 minutes from nothing, most of it CloudFront) |
-| `./walkthrough.sh` | the walkthrough, one command at a time (`--list`, `--help`): steps 1 to 8 are broker federation, step 9 is gateway federation, and step 10 is an optional experiment |
-| `./walkthrough.sh broker`, `./walkthrough.sh gateway` | one approach only: steps 1 to 8, or step 9 |
-| `./walkthrough.sh 5-` | start at step 5 |
-| `./walkthrough.sh --yes` | run it unattended, skipping the long steps and the CloudShell ones (`--yes --all` runs the long ones too) |
+| `./walkthrough.sh broker` | the broker federation walkthrough, one command at a time (`--list`, `--help`): setup, step 1 (the trust), then steps 2 to 8 |
+| `./walkthrough.sh gateway` | the gateway federation walkthrough: setup, step 1, then steps 2 to 6 (6 is an optional experiment with stock AgentGateway) |
+| `./walkthrough.sh broker 5-` | start at step 5 |
+| `./walkthrough.sh gateway --yes` | run it unattended, skipping the long steps and the CloudShell ones (`--yes --all` runs the long ones too) |
 | `./walkthrough.sh reset` | back to the starting point: stop the proxies, delete the actors, remove the source IP lock |
 | `./walkthrough.sh down` | delete the kind cluster and both AWS stacks (`down kind`, `down aws`: one side; asks first) |
 | `./walkthrough.sh proxy ACTOR...` | a local port to each actor, in the background |
 | `./walkthrough.sh logs gateway\|broker\|signing` | broker calls in the egress gateway's log, the broker's own log, or the S3 requests the gateway signed |
 | `./walkthrough.sh trail` | `AssumeRoleWithWebIdentity` in CloudTrail |
 
-Each walkthrough command is shown before it runs, with what to look for. You can paste any of them into bash or zsh after `eval "$(scripts/env.sh)"`. `./walkthrough.sh check-doc` checks that `docs/walkthrough.md` has every command, word for word, under the same number.
+Each walkthrough command is shown before it runs, with what to look for. You can paste any of them into bash or zsh after `eval "$(scripts/env.sh)"`. `./walkthrough.sh check-doc` checks that the walkthrough docs have every command, word for word, under the same number.
 
 What `walkthrough.sh up` calls, if you want the pieces:
 
@@ -84,8 +84,8 @@ What `walkthrough.sh up` calls, if you want the pieces:
 | `scripts/50-aws-federation.sh` | IAM OIDC provider, actor role, data bucket, and broker Lambda (`aws/federation.yaml.tmpl`, `broker/app.py`); `ALLOWED_SOURCE_CIDR` adds the source IP lock |
 | `scripts/60-deploy-actor.sh` | builds the actor image, creates the WorkerPool, atespace, and an ActorTemplate: `s3-agent` (broker federation), or `s3-agent-signed` with `TEMPLATE=s3-agent-signed` (gateway federation); `REPLACE=1` recreates it |
 | `scripts/70-agentgateway.sh` | sets the egress gateway's and router's AgentGateway to `AGW_IMAGE` (v1.8.1 by default; Substrate v1.0.1 ships v1.7.0) |
-| `scripts/71-shared-session-role.sh` | the role for step 10's shared-session experiment (`aws/shared-session-role.yaml`) |
-| `scripts/72-gateway-config.sh off\|shared-session\|web-identity` | the egress gateway's S3 signing route: none, one shared session of the test role (step 10), or each actor's web identity (gateway federation, step 9, patched AgentGateway); validates before applying |
+| `scripts/71-shared-session-role.sh` | the role for the gateway walkthrough's shared-session experiment (step 6) (`aws/shared-session-role.yaml`) |
+| `scripts/72-gateway-config.sh off\|shared-session\|web-identity` | the egress gateway's S3 signing route: none, one shared session of the test role (gateway step 6), or each actor's web identity (gateway federation, gateway step 2, patched AgentGateway); validates before applying |
 | `scripts/73-build-agentgateway.sh` | builds AgentGateway with the gateway federation patches (`patches/`) from a checkout (`AGW_SRC`) and pushes it to the kind registry |
 | `scripts/90-teardown.sh` | deletes the cluster and the stacks (`kind` or `aws` for one side); `walkthrough.sh down` calls it |
 | `scripts/env.sh` | prints the shell settings the walkthrough's commands use |

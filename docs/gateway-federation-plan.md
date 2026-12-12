@@ -8,13 +8,13 @@ Broker federation (the README, walkthrough steps 1 to 8) stays as the baseline: 
 
 | Phase | State | Walkthrough |
 |---|---|---|
-| 0: keep broker federation as the baseline | done | steps 1 to 8 |
-| 1: the shared-session experiment, stock AgentGateway | done, run 2026-12-09: change 2 is needed | step 10 |
-| 2: gateway federation, patched AgentGateway | done, verified 2026-12-07 | step 9 |
+| 0: keep broker federation as the baseline | done | the broker walkthrough |
+| 1: the shared-session experiment, stock AgentGateway | done, run 2026-12-09: change 2 is needed | gateway step 6 |
+| 2: gateway federation, patched AgentGateway | done, verified 2026-12-07 | gateway steps 2 to 5 |
 | 3: a supported configuration surface | not started; follows enterprise-kagent#974 | |
 | 4: hardening and write-up | not started | |
 
-All walkthrough outputs are captured, including step 9's CloudTrail rows (9.15, 2026-12-09).
+All walkthrough outputs are captured, including the gateway walkthrough's CloudTrail rows (5.2, 2026-12-09).
 
 ## Phases
 
@@ -26,7 +26,7 @@ The README presents broker federation as the working approach. Its walkthrough (
 
 The question: can stock AgentGateway sign S3 requests from an actor that holds only placeholders? Stock `backendAuth: aws` gets one hour of explicit credentials for a test role (`scripts/71-shared-session-role.sh`, `scripts/72-gateway-config.sh shared-session`), shared by every actor. No code changes, and no per-actor identity at AWS.
 
-Walkthrough step 10 tests a put and list with the SDK's defaults (10.5), a put where the SDK declares the body's hash (10.6), and a 5 MiB put (10.7). Results on stock v1.8.1, 2026-12-09:
+Gateway walkthrough step 6 tests a put and list with the SDK's defaults (6.5), a put where the SDK declares the body's hash (6.6), and a 5 MiB put (6.7). Results on stock v1.8.1, 2026-12-09:
 
 - The default put fails with `SignatureDoesNotMatch`: the SDK declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, and AgentGateway signs the body's hash. The list works, because it declares the empty body's hash.
 - With `payloadSigning` and `checksum: when_required`, the SDK declares the body's hash, and the put works.
@@ -34,7 +34,7 @@ Walkthrough step 10 tests a put and list with the SDK's defaults (10.5), a put w
 
 So stock AgentGateway can sign only with non-default SDK settings and small bodies. Change 2 is needed.
 
-**Exit (met):** step 10's outputs recorded, and change 2 confirmed.
+**Exit (met):** gateway step 6's outputs recorded, and change 2 confirmed.
 
 ### Phase 2: gateway federation (done)
 

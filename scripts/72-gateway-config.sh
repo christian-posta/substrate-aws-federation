@@ -2,10 +2,10 @@
 # Adds or removes the egress gateway's S3 signing route (docs/gateway-federation.md)
 # in ConfigMap atenet-egress-agentgateway-config, then restarts atenet-egress.
 #   off             the configuration Substrate shipped
-#   shared-session  the experiment in walkthrough step 10: stock AgentGateway signs every
+#   shared-session  the experiment in gateway walkthrough step 6: stock AgentGateway signs every
 #                   actor's requests with one hour of credentials for one test role
 #                   (scripts/71-shared-session-role.sh)
-#   web-identity    gateway federation, walkthrough step 9: patched AgentGateway's
+#   web-identity    gateway federation, gateway walkthrough step 2: patched AgentGateway's
 #                   webIdentity with token.substrate mints each actor's JWT and signs
 #                   with that actor's credentials from AssumeRoleWithWebIdentity on
 #                   the actor role. The session is named
