@@ -25,13 +25,13 @@ Two kinds of requests reach AWS now, and the actor sends only one of them:
 | Request | Sent by | When | `Authorization` |
 |---|---|---|---|
 | S3 calls: `PutObject`, `GetObject`, `ListObjectsV2`, … | the actor's SDK, then the gateway | every call | the SDK's signature with the placeholder key, which the gateway replaces with its own |
-| STS `AssumeRoleWithWebIdentity` | the egress gateway | the actor's first S3 call, then a request in the 5 minutes before the cached credentials expire (one hour, or `durationSeconds`) | none: the call is unsigned, and the actor's JWT goes in the request |
+| STS `AssumeRoleWithWebIdentity` | the egress gateway | the actor's first S3 call, then a request in the 5 minutes before the cached credentials expire (one hour, or `duration`) | none: the call is unsigned, and the actor's JWT goes in the request |
 
 1. **The SDK signs with placeholder keys.** The ActorTemplate sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` to placeholders. boto3 finds them first in its credential chain, so it never fetches credentials. It signs each S3 request as usual; the signature is worthless.
 2. **The connection goes through `atunnel` to the egress gateway,** as in broker federation. The gateway knows which actor is calling from the `worker-for-actor` certificate `atunnel` presents.
 3. **The actor's egress policy has an `https` rule for S3,** where broker federation has `tlsPassthrough`. So the gateway terminates TLS and can read and change the request. The request matches the gateway's signing route, `aws-s3-signing`.
 4. **The route removes the SDK's signature:** `Authorization` (which carries the key ID, the signed headers, and the `Signature` itself), `X-Amz-Date`, and `X-Amz-Security-Token`. It keeps `X-Amz-Content-SHA256`, the SDK's declaration of how the body is sent, because the gateway signs over it (see [the request, before and after](#the-request-before-and-after-the-gateway)).
-5. **The gateway gets the actor's credentials.** If it has none cached for this actor, or they're about to expire, it mints an actor JWT for it (`sub=actor/aws-fed/s3-signed-1`, `aud=sts.amazonaws.com`), the same kind of JWT it puts in the broker request in broker federation. It passes the JWT to STS `AssumeRoleWithWebIdentity` on the actor role, with session name `aws-fed.s3-signed-1`. STS checks it exactly as it does for the broker and returns credentials for one hour (or the route's `durationSeconds`), which the gateway caches for that actor.
+5. **The gateway gets the actor's credentials.** If it has none cached for this actor, or they're about to expire, it mints an actor JWT for it (`sub=actor/aws-fed/s3-signed-1`, `aud=sts.amazonaws.com`), the same kind of JWT it puts in the broker request in broker federation. It passes the JWT to STS `AssumeRoleWithWebIdentity` on the actor role, with session name `aws-fed.s3-signed-1`. STS checks it exactly as it does for the broker and returns credentials for one hour (or the route's `duration`), which the gateway caches for that actor.
 6. **The gateway signs the request with them and sends it to S3.** S3 sees a request signed by the actor's own session, and the role's `${sub}` policy limits it to the actor's prefix.
 
 ## What the actor has
@@ -197,11 +197,11 @@ binds:
 | `region` | yes, here | SigV4 signing region, and the region of the STS endpoint. Without it, AgentGateway looks for the gateway's own AWS configuration, which the egress gateway doesn't have. |
 | `serviceName` | yes, here | SigV4 signing service. Without it, AgentGateway signs a `dynamic` backend's requests for `bedrock`. |
 | `webIdentity.roleArn` | yes | The IAM role to assume. Its trust policy names the IAM OIDC provider for the token's issuer. |
-| `webIdentity.token` | yes | Where the JWT comes from: `substrate: {audiences}`, minted for the actor, with `audiences` defaulting to `[sts.amazonaws.com]`, or `request: {}`, the caller's JWT ([Other token sources](#other-token-sources)). |
+| `webIdentity.token` | yes | Where the JWT comes from: `substrate: {audiences}`, minted for the actor, with `audiences` defaulting to `[sts.amazonaws.com]`, or `request: {source}`, a JWT the caller sent, read from the `Authorization` bearer header by default ([Other token sources](#other-token-sources)). |
 | `webIdentity.sessionName` | no | `RoleSessionName`: a fixed string, or `{expression: ...}` in CEL, where `jwt` holds the exchanged token's claims. Defaults to `<atespace>.<name>` for `substrate` and the token's `sub` for `request` ([naming](#how-the-gateway-names-each-actors-session)). |
-| `webIdentity.durationSeconds` | no | How long STS issues the credentials for: 900 to 43200, and at most the role's `MaxSessionDuration` (3600 for this POC's role). Defaults to one hour ([lifetimes](#how-the-gateway-holds-each-actors-credentials)). |
+| `webIdentity.duration` | no | How long STS issues the credentials for, as a duration like other AgentGateway lifetimes: whole seconds from `15m` to `12h`, and at most the role's `MaxSessionDuration` (one hour for this POC's role). Defaults to one hour ([lifetimes](#how-the-gateway-holds-each-actors-credentials)). |
 
-A route with every option set looks like this. `scripts/72-gateway-config.sh` writes it with `SESSION_NAME_EXPR` and `DURATION_SECONDS`:
+A route with every option set looks like this. `scripts/72-gateway-config.sh` writes it with `SESSION_NAME_EXPR` and `DURATION`:
 
 ```yaml
 backendAuth:
@@ -215,13 +215,29 @@ backendAuth:
           audiences: [sts.amazonaws.com]
       sessionName:
         expression: 'jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID'
-      durationSeconds: 900
+      duration: 15m
 ```
 
 ```bash
-SESSION_NAME_EXPR='jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID' DURATION_SECONDS=900 \
+SESSION_NAME_EXPR='jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID' DURATION=15m \
   scripts/72-gateway-config.sh web-identity
 ```
+
+### When the exchange fails
+
+Each token source fails the way the closest existing AgentGateway feature does. `token.request` follows `oauthTokenExchange`: a problem with the caller's token is the caller's error. `token.substrate` follows Substrate's own token exchange in `substrateEgress`, and errors from minting the actor's JWT pass through unchanged.
+
+| What happened | `token.request` | `token.substrate` |
+|---|---|---|
+| No token at `source`, or not a JWT, or no `sub` | 400 | n/a |
+| The token's `exp` has passed (checked before calling STS) | 401 | n/a |
+| STS rejects the token: `InvalidIdentityToken`, `IDPRejectedClaim`, `AccessDenied` | 400 | 403, `SubstrateEgressDenied` |
+| STS says the token expired: `ExpiredTokenException` | 401 | 403, `SubstrateEgressDenied` |
+| STS throttles, can't reach the IdP, or doesn't answer in 5 seconds | 502 | 503, `SubstrateEgressUnavailable` |
+| Any other STS error, such as a disabled region | 500 | 500, `SubstrateEgressMisconfigured` |
+| `token.substrate` on a route without `substrateEgress` | n/a | 500 |
+
+The response body is AgentGateway's generic message for the error, not STS's. A 403 from `token.substrate` says `actor egress policy denied`, as Substrate's own token exchange does. The STS error code and message go to the gateway's request log, except for a `token.request` token STS rejects, which is logged at debug level like `oauthTokenExchange`'s rejections. Every row has a unit test. Live, walkthrough step 9 covers the success path, and the `token.substrate` 403 ran on the cluster ([What we proved](#what-we-proved)).
 
 To read the route back from the cluster, see [walkthrough 9.4](walkthrough.md#94-the-signing-route-a-role-no-keys). The script saves the whole file in `.state/egress-config.web-identity.yaml`.
 
@@ -347,7 +363,7 @@ Broker federation works the same way, in the broker's code (`broker/app.py`): it
 ## How the gateway holds each actor's credentials
 
 > [!IMPORTANT]
-> The egress gateway keeps every active actor's AWS credentials in its own memory, and nowhere else. They're never written to disk or a Kubernetes Secret, and the actor never sees them. Anyone who can read the gateway's memory gets the credentials of every actor that recently called AWS, usable until they expire. The gateway can already mint any actor's JWT, so this doesn't add a party to trust, but `durationSeconds` limits how long a stolen copy works.
+> The egress gateway keeps every active actor's AWS credentials in its own memory, and nowhere else. They're never written to disk or a Kubernetes Secret, and the actor never sees them. Anyone who can read the gateway's memory gets the credentials of every actor that recently called AWS, usable until they expire. The gateway can already mint any actor's JWT, so this doesn't add a party to trust, but `duration` limits how long a stolen copy works.
 
 What STS returns are temporary credentials: an access key ID, a secret key, and a session token. On each S3 request, the gateway uses the secret to compute the SigV4 signature, sets `Authorization`, `X-Amz-Date`, and `X-Amz-Security-Token`, and forwards the request.
 
@@ -359,7 +375,7 @@ What STS returns are temporary credentials: an access key ID, a secret key, and 
 
 | What | Lifetime | Set by |
 |---|---|---|
-| Credentials from STS | one hour, or `webIdentity.durationSeconds` (900 to the role's maximum) | STS default; the route |
+| Credentials from STS | one hour, or `webIdentity.duration` (`15m` to the role's maximum) | STS default; the route |
 | Cache entry | until 60 seconds before the credentials expire | `ASSUMED_CREDENTIAL_REFRESH_BUFFER` |
 | Refresh | the first request in the 5 minutes before the entry expires exchanges again; the other requests keep using the cached credentials | `WEB_IDENTITY_REFRESH_WINDOW` (the patch's fourth commit; `assumeRole` keeps 5 seconds) |
 | Failed refresh | the cached credentials keep working until the entry expires; then the next request exchanges, and fails if STS still does | `ExpiringCache` |
@@ -378,10 +394,10 @@ So an active actor costs one `AssumeRoleWithWebIdentity` per credential lifetime
 | STS calls grow with | providers | active actors × replicas |
 | Stored | encrypted in the gateway's credential store, and in each supervisor's memory | only in the egress gateway's memory |
 | Who signs | the sandbox's supervisor; a shared pool member holds up to 256 sandboxes' keys | the egress gateway, for every active actor |
-| Lifetime | the profile's `max_lifetime_seconds`, 3600 upstream | `durationSeconds`, one hour by default |
+| Lifetime | the profile's `max_lifetime_seconds`, 3600 upstream | `duration`, one hour by default |
 | Refresh | 5 minutes before expiry, ahead of use | by a request in the 5 minutes before the entry expires |
 
-**Run on the cluster** (2026-12-10, image `awsfed-8e03973717`, after walkthrough step 9). `DURATION_SECONDS=900 scripts/72-gateway-config.sh web-identity` set the lifetime, and `s3-signed-1` listed its prefix every 30 seconds for 16 minutes. All 32 requests succeeded. CloudTrail:
+**Run on the cluster** (2026-12-10, image `awsfed-8e03973717`, after walkthrough step 9). `DURATION_SECONDS=900 scripts/72-gateway-config.sh web-identity` set the lifetime (the field was `durationSeconds` then; it's now `duration: 15m`, set with `DURATION=15m`), and `s3-signed-1` listed its prefix every 30 seconds for 16 minutes. All 32 requests succeeded. CloudTrail:
 
 ```
 2026-12-10T23:15:02Z  durationSeconds=unset  expires=2026-12-11T00:15:02Z   step 9, the default
@@ -400,7 +416,9 @@ Only the JWT's source is specific to Substrate. Everything after that is the sam
 | `token` | The JWT | Needs on the route | Default session name | Credentials cached per |
 |---|---|---|---|---|
 | `substrate: {audiences}` | minted for the actor on the connection | `substrateEgress` | `<atespace>.<name>` | actor (atespace, name, UID) |
-| `request: {}` | the caller's own JWT | `jwtAuth`, which validates it | the token's `sub` | token |
+| `request: {source}` | read from the request, at `source` | nothing; `jwtAuth` optional | the token's `sub` | token |
+
+`source` is an `AuthorizationLocation`, the type AgentGateway already uses to say where a credential is: a `header` with an optional `prefix`, a `queryParameter`, a `cookie`, or a CEL `expression`. It defaults to the `Authorization` header with a `Bearer ` prefix. That's how `oauthTokenExchange` reads its `subjectToken`, and `webIdentity` behaves the same way: STS validates the token, so the gateway only decodes it to read `sub` and check `exp`.
 
 With `token.request`, a gateway that isn't running Substrate can give each caller its own AWS session. A user's or an agent's token from an IdP becomes credentials for that subject, and nobody shares one set of keys:
 
@@ -412,6 +430,7 @@ policies:
     audiences: [sts.amazonaws.com]
     jwks:
       url: https://idp.example.com/.well-known/jwks.json
+    preserveToken: true           # keep the token in Authorization for webIdentity
 backends:
 - host: s3.us-west-2.amazonaws.com:443
   policies:
@@ -422,18 +441,24 @@ backends:
         webIdentity:
           roleArn: arn:aws:iam::606469916935:role/user-role
           token:
-            request: {}
+            request: {}           # source defaults to the Authorization bearer header
           sessionName:
             expression: 'jwt.email'
 ```
 
-AWS must trust the IdP itself, with an IAM OIDC provider for its issuer, and the role's trust policy must accept the token's `aud`. `jwtAuth` keeps the claims after validation even when it strips the token from the request. That's how stock `backendAuth: passthrough` forwards the caller's token. A token can carry claims STS reads, such as session tags, so the gateway exchanges each distinct token once and doesn't reuse credentials across tokens with the same `sub`. Actor JWTs from Substrate carry the same claims every time, so they're cached per actor instead.
+A caller that sends its ID token somewhere else names that place instead, for example `request: {source: {header: {name: x-id-token}}}`.
+
+- **`jwtAuth` is optional.** STS checks the token's signature, issuer, and audience against the IAM OIDC provider, so a forged token gets no credentials either way. `jwtAuth` in front rejects bad tokens before they cost an STS call, and limits the route to the issuers you expect. It removes the token from the request after validating it, so set `preserveToken: true`, or `webIdentity` finds no token and returns 400.
+- **AWS must trust the IdP itself,** with an IAM OIDC provider for its issuer, and the role's trust policy must accept the token's `aud`.
+- **A token can carry claims STS reads,** such as session tags, so the gateway exchanges each distinct token once and doesn't reuse credentials across tokens with the same `sub`. Actor JWTs from Substrate carry the same claims every time, so they're cached per actor instead.
 
 `token.request` has unit tests in the patch but hasn't run against AWS. Walkthrough step 9 runs `token.substrate`.
 
+**Not supported: a token from another exchange.** An IdP token often has the application's audience, not one AWS trusts. A common fix is to exchange it first, with RFC 8693 at the IdP, for a token with the right audience. AgentGateway's `oauthTokenExchange` does that exchange, but a backend has one `backendAuth`, so it can't feed `webIdentity`. Two ways around it, before adding a third token source: add the application's audience to the IAM OIDC provider's client IDs, which needs no exchange, or put the exchange in front of the route.
+
 ## What AgentGateway needs: stock v1.8.1 and the patch
 
-Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/`): four commits on their own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. The first (`0001-…`) makes changes 1 and 2 below. The second (`0002-…`) adds `sessionName` to change 1. The third (`0003-…`) renames change 1's `substrateWebIdentity` to `webIdentity` and adds the `token` source, so the same configuration works with a JWT that doesn't come from Substrate. The fourth (`0004-…`) adds `durationSeconds` and refreshes credentials five minutes ahead ([How the gateway holds each actor's credentials](#how-the-gateway-holds-each-actors-credentials)). Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
+Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It needs this POC's patch (`patches/`): five commits on their own branch, `aws-web-identity`, based on upstream `main` at `722c4f1bca`. The first (`0001-…`) makes changes 1 and 2 below. The second (`0002-…`) adds `sessionName` to change 1. The third (`0003-…`) renames change 1's `substrateWebIdentity` to `webIdentity` and adds the `token` source, so the same configuration works with a JWT that doesn't come from Substrate. The fourth (`0004-…`) adds the credential lifetime and refreshes credentials five minutes ahead ([How the gateway holds each actor's credentials](#how-the-gateway-holds-each-actors-credentials)). The fifth (`0005-…`) aligns `webIdentity` with the rest of AgentGateway: `token.request` reads the token from an `AuthorizationLocation` as `oauthTokenExchange` does, failed exchanges map to the statuses in [When the exchange fails](#when-the-exchange-fails), the lifetime becomes `duration: 15m` instead of `durationSeconds: 900`, and the config schema is regenerated. Nothing is committed to `main` or pushed. Substrate itself needs no code changes, only the gateway configuration that `scripts/72-gateway-config.sh` writes.
 
 | What gateway federation needs | Stock v1.8.1 | With the patch |
 |---|---|---|
@@ -448,13 +473,13 @@ The branch is checked out in a separate worktree, `~/rust/agentgateway-awsfed`, 
 **Change 1: `webIdentity`, per-actor credentials.** Stock `backendAuth: aws` signs with the gateway's own AWS credentials, from explicit keys or the default provider chain, optionally followed by `AssumeRole`. It has no `AssumeRoleWithWebIdentity`, and the signer can't tell which actor a request belongs to. The patch:
 
 - has `substrateEgress` put a JWT minter for the request's actor on the request. It uses the same ate-api-server client and JWT cache `substrateEgress` already uses for `replaceHeaders` (only the egress gateway may mint actor JWTs).
-- adds `webIdentity { roleArn, token, sessionName }` to `backendAuth: aws`. With `token.substrate`, the signer mints the actor's JWT (15 minutes), calls `AssumeRoleWithWebIdentity`, and caches the credentials per actor and role, refreshing them in the 5 minutes before the cache entry expires. It names the session `<atespace>.<actor>`, as the broker does, unless `sessionName` sets a fixed name or a CEL expression over the JWT's claims ([how and why](#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's validated JWT instead ([Other token sources](#other-token-sources)).
+- adds `webIdentity { roleArn, token, sessionName, duration }` to `backendAuth: aws`. With `token.substrate`, the signer mints the actor's JWT (15 minutes), calls `AssumeRoleWithWebIdentity`, and caches the credentials per actor and role, refreshing them in the 5 minutes before the cache entry expires. It names the session `<atespace>.<actor>`, as the broker does, unless `sessionName` sets a fixed name or a CEL expression over the JWT's claims ([how and why](#how-the-gateway-names-each-actors-session)). `token.request` exchanges a JWT from the request instead ([Other token sources](#other-token-sources)).
 
 **Change 2: sign the payload hash the SDK declared.** Stock AgentGateway buffers the whole body, up to `maxBufferSize` (2 MiB by default), and signs its SHA-256. It leaves the client's `x-amz-content-sha256` header in place, though. boto3 1.44's default upload declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` there, which doesn't match a signature over the body's hash. Uploads over 2 MiB would be refused outright. ([The table above](#the-request-before-and-after-the-gateway) shows what boto3 declares for each kind of request.) The patch reads `x-amz-content-sha256` and signs that value as is: a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. The body then streams through without buffering. Chunk-signed uploads (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and similar) chain a signature per chunk from the client's key, so the gateway refuses them. OpenShell's supervisor handles the payload the same way.
 
 Step 10 shows what stock AgentGateway does without change 2: boto3's default put fails with `SignatureDoesNotMatch`, and a 5 MiB put is refused by the buffer (see below).
 
-The patch has unit tests for the session name, both token sources, the declared hash, and parsing the new configuration. AgentGateway's existing AWS, Substrate, and auth tests pass with it.
+The patch has unit tests for the session name, both token sources, the error mapping, the declared hash, and parsing the new configuration. AgentGateway's existing AWS, Substrate, and auth tests pass with it.
 
 ## What we proved
 
@@ -476,14 +501,17 @@ Walkthrough step 9, run on 2026-12-07 on kind with Substrate v1.0.1 and the patc
 
 CloudTrail (9.15, captured 2026-12-09 on a rerun) shows one `AssumeRoleWithWebIdentity` per signed actor, `user=actor/aws-fed/s3-signed-1` with `session=aws-fed.s3-signed-1` and the same for `s3-signed-2`, from the cluster's egress address instead of the Lambda's. One exchange covered all of each actor's requests in the step, because the gateway caches the credentials.
 
-Step 9 passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures the route as `webIdentity` with `token.substrate`. CloudTrail again showed one exchange per actor, `session=aws-fed.s3-signed-1` at 22:20:57Z and `session=aws-fed.s3-signed-2` at 22:21:08Z. It passed once more with `awsfed-8e03973717`, which adds `durationSeconds` and the earlier refresh.
+Step 9 passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures the route as `webIdentity` with `token.substrate`. CloudTrail again showed one exchange per actor, `session=aws-fed.s3-signed-1` at 22:20:57Z and `session=aws-fed.s3-signed-2` at 22:21:08Z. It passed once more with `awsfed-8e03973717`, which adds `durationSeconds` and the earlier refresh. On 2026-12-12 it passed with `awsfed-a7c059869f` (patch 0005), with only 9.1, the build, skipped. On the same image:
+
+- `DURATION=15m` wrote `duration: 15m`, and requests succeeded. `DURATION=899s` was refused at validation, again with the generic `untagged enum BackendAuthCompat` error.
+- With the route's `roleArn` changed to a role that doesn't exist, STS refused the exchange with `AccessDenied`. `s3-signed-1`'s list got a 403, and the gateway's request log showed `route=default/aws-s3-signing http.status=403 ate.actor.name=s3-signed-1 error="STS denied the actor: …"`.
 
 ## What doesn't work, and what's untested
 
 - **Presigned URLs.** A presigned URL is for handing to someone who has no credentials, so the secret has to be in the client. S3 browser POST policies have the same problem.
 - **Chunk-signed uploads.** The gateway refuses them. boto3 doesn't use them over HTTPS by default.
 - **The configuration is hand-edited.** A reinstall removes the route. Phase 3 of the plan is about a supported surface.
-- **Untested: an actor outside the trust policy** (step 5.4 for broker federation). The patch returns a failed exchange as a backend auth error, so the actor probably sees a gateway error instead of STS's `AccessDenied`.
+- **Untested: an actor outside the trust policy** (step 5.4 for broker federation). A role the actor can't assume, which STS refuses with the same `AccessDenied`, reached the actor as a 403 ([What we proved](#what-we-proved)), so an actor outside the trust policy should too.
 - **Implementation notes for an upstream PR:** the AWS SDK in the gateway probes IMDS for a region the first time it loads its configuration (harmless, the region is set). `substrateEgress` clones its ate-api-server client into every request for the minter, which upstream would want lighter.
 - **The gateway decides which actor's credentials sign each request.** That's the same trust Substrate already places in it to mint actor JWTs. In exchange, the actor holds nothing worth copying, its snapshots hold no AWS credentials, and the gateway logs every S3 request with the actor that made it (walkthrough 9.14).
 

@@ -12,8 +12,8 @@
 #                   <atespace>.<name> unless SESSION_NAME (a fixed name) or
 #                   SESSION_NAME_EXPR (CEL; jwt holds the actor JWT's claims) is set:
 #                     SESSION_NAME_EXPR='jwt.sub.replace("actor/", "").replace("/", ".")'
-#                   DURATION_SECONDS (900 to the role's maximum) sets how long STS
-#                   issues each actor's credentials for; one hour if unset.
+#                   DURATION (a duration like 15m, at most the role's maximum) sets how
+#                   long STS issues each actor's credentials for; one hour if unset.
 # The route matches the S3 hosts, keeps substrateEgress (actor authorization and
 # the egress policy still apply), removes the SDK's signature headers, and adds
 # backendAuth. Running kubectl ate install again puts the shipped configuration back.
@@ -56,11 +56,11 @@ case "${mode}" in
     [[ "${role_arn}" == arn:* ]] || die "no actor role; run scripts/50-aws-federation.sh"
     [[ -z "${SESSION_NAME:-}" || -z "${SESSION_NAME_EXPR:-}" ]] || die "set SESSION_NAME or SESSION_NAME_EXPR, not both"
     auth="$(jq -nc --arg region "${AWS_REGION}" --arg role "${role_arn}" \
-      --arg name "${SESSION_NAME:-}" --arg expr "${SESSION_NAME_EXPR:-}" --arg duration "${DURATION_SECONDS:-}" '
+      --arg name "${SESSION_NAME:-}" --arg expr "${SESSION_NAME_EXPR:-}" --arg duration "${DURATION:-}" '
       {aws: {region: $region, serviceName: "s3", webIdentity: (
         {roleArn: $role, token: {substrate: {audiences: ["sts.amazonaws.com"]}}}
         + (if $name != "" then {sessionName: $name} elif $expr != "" then {sessionName: {expression: $expr}} else {} end)
-        + (if $duration != "" then {durationSeconds: ($duration | tonumber)} else {} end)
+        + (if $duration != "" then {duration: $duration} else {} end)
       )}}')"
     ;;
   *)

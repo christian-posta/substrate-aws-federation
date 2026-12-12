@@ -684,13 +684,13 @@ scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
 ```
 
 ```
-==> Building localhost:5001/agentgateway:awsfed-8e03973717 from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
-localhost:5001/agentgateway:awsfed-8e03973717@sha256:78d762c9c6e254abade8f77ca9706811243a3d54d8ac21ac66bbccc674c98c36
+==> Building localhost:5001/agentgateway:awsfed-a7c059869f from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-a7c059869f@sha256:859edbe7547d4b1d23e73ab26f04b8255ec795044165176bfe1eb01a3513749c
 ```
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
 
-- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor, getting new ones up to five minutes before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)). `durationSeconds` sets the credentials' lifetime, one hour by default ([how the gateway holds them](gateway-federation.md#how-the-gateway-holds-each-actors-credentials)).
+- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor, getting new ones up to five minutes before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges a JWT from the request instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)). `duration` sets the credentials' lifetime, one hour by default ([how the gateway holds them](gateway-federation.md#how-the-gateway-holds-each-actors-credentials)).
 - signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
 
 ### 9.2 Run it in the egress gateway and the router
@@ -712,7 +712,7 @@ scripts/72-gateway-config.sh web-identity
 ```
 
 ```
-==> Validating with localhost:5001/agentgateway:awsfed-8e03973717@sha256:78d762c9c6e254abade8f77ca9706811243a3d54d8ac21ac66bbccc674c98c36
+==> Validating with localhost:5001/agentgateway:awsfed-a7c059869f@sha256:859edbe7547d4b1d23e73ab26f04b8255ec795044165176bfe1eb01a3513749c
 Configuration is valid!
 
 ==> Applying atenet-egress-agentgateway-config (web-identity)
@@ -769,7 +769,7 @@ Look for:
 
 - `substrateEgress`, as on the catch-all route. It identifies the actor from `atunnel`'s `worker-for-actor` certificate, applies the actor's egress policy, and gives `token.substrate` a minter for that actor's JWT. `webIdentity` with `token.substrate` fails on a route without it.
 - `requestHeaderModifier` removes the signature the actor's SDK made with its placeholder keys.
-- `backendAuth.aws.webIdentity`: the actor role from step 1, and `token.substrate`, so the gateway mints the actor's JWT with the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix. `sessionName` and `durationSeconds` are optional and go next to `roleArn` (`SESSION_NAME`, `SESSION_NAME_EXPR`, and `DURATION_SECONDS` in 9.3's script).
+- `backendAuth.aws.webIdentity`: the actor role from step 1, and `token.substrate`, so the gateway mints the actor's JWT with the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix. `sessionName` and `duration` are optional and go next to `roleArn` (`SESSION_NAME`, `SESSION_NAME_EXPR`, and `DURATION` in 9.3's script).
 
 `kubectl ate install` puts the shipped configuration back, and `scripts/72-gateway-config.sh off` does the same.
 

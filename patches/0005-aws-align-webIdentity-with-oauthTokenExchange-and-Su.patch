@@ -1,0 +1,1141 @@
+From a7c059869f3a463e7c6d39c5cba290acb9d61682 Mon Sep 17 00:00:00 2001
+From: Christian Posta <christian.posta@gmail.com>
+Date: Sat, 12 Dec 2026 12:22:54 -0700
+Subject: [PATCH] aws: align webIdentity with oauthTokenExchange and Substrate
+ egress
+
+token.request reads the JWT from source, an AuthorizationLocation that
+defaults to the Authorization Bearer header, as oauthTokenExchange reads
+its subject token. It no longer needs a JWT policy on the route; STS
+validates the token. A missing or malformed token is a 400, and an
+expired one a 401.
+
+A failed exchange maps by token source. For token.request, STS rejecting
+the token is a 400 (401 if expired), an unavailable STS a 502, and
+anything else a 500. For token.substrate, minting errors pass through
+unchanged, and STS errors map to SubstrateEgressDenied, Unavailable, or
+Misconfigured, as Substrate's own token exchange does. sign_request
+returns ProxyError so these keep their status.
+
+durationSeconds becomes duration, a duration string like other
+AgentGateway lifetimes, from 15m to 12h.
+
+Regenerate the config schema.
+
+Signed-off-by: Christian Posta <christian.posta@gmail.com>
+---
+ crates/agentgateway/src/http/auth/aws.rs | 481 ++++++++++++++++-------
+ crates/agentgateway/src/http/auth/mod.rs |   4 +-
+ schema/admin.json                        | 152 ++++++-
+ schema/config.json                       | 146 ++++++-
+ schema/config.md                         |  20 +
+ 5 files changed, 636 insertions(+), 167 deletions(-)
+
+diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
+index 178baba70b..b565620e80 100644
+--- a/crates/agentgateway/src/http/auth/aws.rs
++++ b/crates/agentgateway/src/http/auth/aws.rs
+@@ -19,6 +19,7 @@ use super::BackendAuthError;
+ use crate::http::expiring_cache::ExpiringCache;
+ use crate::http::substrate::ActorJwtMinter;
+ use crate::llm::bedrock::AwsRegion;
++use crate::proxy::ProxyError;
+ use crate::util::ErrorContext;
+ use crate::*;
+ 
+@@ -103,42 +104,50 @@ pub struct AwsWebIdentity {
+ 	/// `substrate` names it `<atespace>.<name>` after the actor.
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub session_name: Option<AwsSessionName>,
+-	/// Lifetime of the credentials STS issues (DurationSeconds), 900-43200, at
+-	/// most the role's maximum session duration. If unset, STS issues them for
+-	/// one hour.
++	/// Lifetime of the credentials STS issues (DurationSeconds), in whole seconds
++	/// from 15m to 12h, and at most the role's maximum session duration. If
++	/// unset, STS issues them for one hour.
+ 	#[serde(
+ 		default,
+ 		skip_serializing_if = "Option::is_none",
+-		deserialize_with = "de_duration_seconds"
++		deserialize_with = "de_web_identity_duration",
++		serialize_with = "crate::serdes::serde_dur_option::serialize"
+ 	)]
+-	pub duration_seconds: Option<i32>,
++	#[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
++	pub duration: Option<Duration>,
+ }
+ 
+ // STS DurationSeconds limits: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html
+-const MIN_DURATION_SECONDS: i32 = 900;
+-const MAX_DURATION_SECONDS: i32 = 43200;
++const MIN_DURATION: Duration = Duration::from_secs(900);
++const MAX_DURATION: Duration = Duration::from_secs(43200);
+ 
+-fn de_duration_seconds<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
++fn de_web_identity_duration<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+ where
+ 	D: serde::Deserializer<'de>,
+ {
+-	let seconds: Option<i32> = Option::deserialize(deserializer)?;
+-	if let Some(seconds) = seconds
+-		&& !(MIN_DURATION_SECONDS..=MAX_DURATION_SECONDS).contains(&seconds)
++	let duration = crate::serdes::serde_dur_option::deserialize(deserializer)?;
++	if let Some(duration) = duration
++		&& (!(MIN_DURATION..=MAX_DURATION).contains(&duration) || duration.subsec_nanos() != 0)
+ 	{
+ 		return Err(serde::de::Error::custom(format!(
+-			"durationSeconds must be {MIN_DURATION_SECONDS}-{MAX_DURATION_SECONDS}, got {seconds}"
++			"duration must be whole seconds from 15m to 12h, got {duration:?}"
+ 		)));
+ 	}
+-	Ok(seconds)
++	Ok(duration)
+ }
+ 
+ /// Where the JWT that `webIdentity` exchanges comes from.
+ #[apply(schema!)]
+ pub enum AwsWebIdentityToken {
+-	/// The caller's JWT, as validated by the route's JWT authentication policy.
+-	/// Each distinct token is exchanged once.
+-	Request {},
++	/// A JWT read from the incoming request. STS validates it; the gateway only
++	/// checks that it has not expired. Each distinct token is exchanged once.
++	Request {
++		/// Where the token is read from in the incoming request. Defaults to the
++		/// Authorization Bearer header. A JWT authentication policy on the route
++		/// removes the token from its location unless it sets `preserveToken`.
++		#[serde(default)]
++		source: super::AuthorizationLocation,
++	},
+ 	/// A JWT for the Substrate actor that sent the request, minted by the
+ 	/// route's substrateEgress policy. Credentials are cached per actor.
+ 	Substrate {
+@@ -703,7 +712,7 @@ pub(super) async fn sign_request(
+ 	client: &client::Client,
+ 	req: &mut http::Request,
+ 	aws_auth: &AwsAuth,
+-) -> Result<(), BackendAuthError> {
++) -> Result<(), ProxyError> {
+ 	// Resolve any dynamic (CEL) session tags and session name first, while the
+ 	// request is intact. The CEL context reads headers and extensions (JWT
+ 	// claims, etc.), which the proxy keeps on the request until after late
+@@ -718,23 +727,25 @@ pub(super) async fn sign_request(
+ 		),
+ 		_ => None,
+ 	};
+-	let (web_identity_token, resolved_session_name) = match aws_auth {
+-		AwsAuth::WebIdentity { web_identity, .. } => {
+-			let source = web_identity_source(web_identity, req).map_err(BackendAuthError::local)?;
+-			let token = Box::pin(source.token())
+-				.await
+-				.map_err(BackendAuthError::local)?;
++	let web_identity = match aws_auth {
++		AwsAuth::WebIdentity {
++			web_identity,
++			web_identity_cache,
++			..
++		} => {
++			let source = web_identity_source(web_identity, req)?;
++			let token = Box::pin(source.token()).await?;
+ 			let session_name = resolve_web_identity_session_name(web_identity, &token, req)
+ 				.map_err(BackendAuthError::local)?;
+-			(Some(token), Some(session_name))
++			Some((web_identity, web_identity_cache, token, session_name))
+ 		},
+-		_ => match aws_auth.assume_role().and_then(|a| a.session_name.as_ref()) {
+-			Some(name @ AwsSessionName::Dynamic { .. }) => (
+-				None,
+-				Some(name.resolve(req).map_err(BackendAuthError::local)?),
+-			),
+-			_ => (None, None),
++		_ => None,
++	};
++	let resolved_session_name = match aws_auth.assume_role().and_then(|a| a.session_name.as_ref()) {
++		Some(name @ AwsSessionName::Dynamic { .. }) => {
++			Some(name.resolve(req).map_err(BackendAuthError::local)?)
+ 		},
++		_ => None,
+ 	};
+ 	// A client that already declared its payload hash (S3 clients always do)
+ 	// keeps it: sign that value instead of buffering the body. AWS checks the
+@@ -752,9 +763,12 @@ pub(super) async fn sign_request(
+ 			{
+ 				http::BodyInspection::Complete(body) => Some(body),
+ 				http::BodyInspection::Partial(_) => {
+-					return Err(BackendAuthError::local(anyhow::anyhow!(
+-						"request body exceeds buffer limit of {lim} bytes"
+-					)));
++					return Err(
++						BackendAuthError::local(anyhow::anyhow!(
++							"request body exceeds buffer limit of {lim} bytes"
++						))
++						.into(),
++					);
+ 				},
+ 			}
+ 		},
+@@ -792,21 +806,36 @@ pub(super) async fn sign_request(
+ 			}
+ 		},
+ 	};
+-	let creds = tokio::time::timeout(
+-		super::CLOUD_AUTH_TIMEOUT,
+-		Box::pin(load_credentials(
+-			client,
+-			aws_auth,
+-			region,
+-			resolved_tags,
+-			resolved_session_name,
+-			web_identity_token,
+-		)),
+-	)
+-	.await
+-	.ctx("AWS credential fetch timed out after 5s")
+-	.map_err(BackendAuthError::credential_provider)?
+-	.map_err(classify_aws_credentials_error)?
++	let creds = match web_identity {
++		Some((web_identity, web_identity_cache, token, session_name)) => tokio::time::timeout(
++			super::CLOUD_AUTH_TIMEOUT,
++			Box::pin(load_web_identity_credentials(
++				client,
++				web_identity,
++				web_identity_cache,
++				region,
++				token,
++				session_name,
++			)),
++		)
++		.await
++		.unwrap_or_else(|_| Err(StsError::timed_out().into()))
++		.map_err(|e| web_identity_error(&web_identity.token, e))?,
++		None => tokio::time::timeout(
++			super::CLOUD_AUTH_TIMEOUT,
++			Box::pin(load_credentials(
++				client,
++				aws_auth,
++				region,
++				resolved_tags,
++				resolved_session_name,
++			)),
++		)
++		.await
++		.ctx("AWS credential fetch timed out after 5s")
++		.map_err(BackendAuthError::credential_provider)?
++		.map_err(classify_aws_credentials_error)?,
++	}
+ 	.into();
+ 
+ 	let service = signing_service_name(req, aws_auth);
+@@ -896,27 +925,7 @@ async fn load_credentials(
+ 	signing_region: &str,
+ 	resolved_tags: Option<Arc<[(String, String)]>>,
+ 	resolved_session_name: Option<String>,
+-	web_identity_token: Option<WebIdentityToken>,
+ ) -> anyhow::Result<Credentials> {
+-	if let AwsAuth::WebIdentity {
+-		web_identity,
+-		web_identity_cache,
+-		..
+-	} = aws_auth
+-	{
+-		let (Some(token), Some(session_name)) = (web_identity_token, resolved_session_name) else {
+-			anyhow::bail!("webIdentity token or session name was not resolved");
+-		};
+-		return load_web_identity_credentials(
+-			client,
+-			web_identity,
+-			web_identity_cache,
+-			signing_region,
+-			token,
+-			session_name,
+-		)
+-		.await;
+-	}
+ 	if let (Some(assume_role), Some(cache)) = (aws_auth.assume_role(), aws_auth.assume_role_cache()) {
+ 		load_assumed_credentials(
+ 			client,
+@@ -1101,15 +1110,13 @@ async fn load_web_identity_credentials(
+ 				.assume_role_with_web_identity()
+ 				.role_arn(&web_identity.role_arn)
+ 				.role_session_name(&session_name)
+-				.set_duration_seconds(web_identity.duration_seconds)
++				.set_duration_seconds(web_identity.duration.map(|d| d.as_secs() as i32))
+ 				.web_identity_token(jwt.expose_secret())
+ 				.send()
+ 				.await
+-				.map_err(|e| {
+-					anyhow::anyhow!(
+-						"AssumeRoleWithWebIdentity: {}",
+-						aws_sdk_sts::error::DisplayErrorContext(&e)
+-					)
++				.map_err(|e| StsError {
++					code: aws_sdk_sts::error::ProvideErrorMetadata::code(&e).map(String::from),
++					message: aws_sdk_sts::error::DisplayErrorContext(&e).to_string(),
+ 				})?;
+ 			let creds = output.credentials().ok_or(anyhow::anyhow!(
+ 				"AssumeRoleWithWebIdentity returned no credentials"
+@@ -1125,10 +1132,68 @@ async fn load_web_identity_credentials(
+ 		.await
+ }
+ 
++/// STS refused or failed an AssumeRoleWithWebIdentity call.
++#[derive(Debug, thiserror::Error)]
++#[error("AssumeRoleWithWebIdentity: {message}")]
++struct StsError {
++	/// The STS error code, if STS answered.
++	code: Option<String>,
++	message: String,
++}
++
++impl StsError {
++	fn timed_out() -> Self {
++		Self {
++			code: None,
++			message: format!("timed out after {:?}", super::CLOUD_AUTH_TIMEOUT),
++		}
++	}
++}
++
++/// How a failed exchange maps to a response. `token.request` follows
++/// oauthTokenExchange: STS rejecting the caller's token is the caller's error.
++/// `token.substrate` follows Substrate's own token exchange.
++fn web_identity_error(token: &AwsWebIdentityToken, error: anyhow::Error) -> ProxyError {
++	let Some(sts) = error.downcast_ref::<StsError>() else {
++		return BackendAuthError::local(error).into();
++	};
++	let code = sts.code.as_deref();
++	let denied = matches!(
++		code,
++		Some("InvalidIdentityToken" | "ExpiredTokenException" | "IDPRejectedClaim" | "AccessDenied")
++	);
++	let unavailable = matches!(code, None | Some("Throttling" | "IDPCommunicationError"));
++	match token {
++		AwsWebIdentityToken::Request { .. } if code == Some("ExpiredTokenException") => {
++			debug!(error = %sts, "STS rejected an expired webIdentity token");
++			ProxyError::JwtAuthenticationFailure(crate::http::jwt::TokenError::Invalid(
++				jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
++			))
++		},
++		AwsWebIdentityToken::Request { .. } if denied => {
++			debug!(error = %sts, "STS rejected the webIdentity token");
++			ProxyError::InvalidRequest
++		},
++		AwsWebIdentityToken::Request { .. } if unavailable => {
++			BackendAuthError::credential_provider(error).into()
++		},
++		AwsWebIdentityToken::Request { .. } => BackendAuthError::local(error).into(),
++		AwsWebIdentityToken::Substrate { .. } if denied => {
++			ProxyError::SubstrateEgressDenied(format!("STS denied the actor: {sts}"))
++		},
++		AwsWebIdentityToken::Substrate { .. } if unavailable => {
++			ProxyError::SubstrateEgressUnavailable(sts.to_string())
++		},
++		AwsWebIdentityToken::Substrate { .. } => {
++			ProxyError::SubstrateEgressMisconfigured(sts.to_string())
++		},
++	}
++}
++
+ /// What a `webIdentity.token` source needs from the request, taken before any
+ /// await so the request is not held across one.
+ enum WebIdentitySource {
+-	Request(crate::http::jwt::Claims),
++	Request(String),
+ 	Substrate {
+ 		minter: ActorJwtMinter,
+ 		audiences: Vec<String>,
+@@ -1138,16 +1203,14 @@ enum WebIdentitySource {
+ fn web_identity_source(
+ 	web_identity: &AwsWebIdentity,
+ 	req: &http::Request,
+-) -> anyhow::Result<WebIdentitySource> {
++) -> Result<WebIdentitySource, ProxyError> {
+ 	match &web_identity.token {
+-		AwsWebIdentityToken::Request {} => req
+-			.extensions()
+-			.get::<crate::http::jwt::Claims>()
+-			.cloned()
++		AwsWebIdentityToken::Request { source } => super::oauth::extract_subject_token(source, req)
+ 			.map(WebIdentitySource::Request)
+-			.ok_or(anyhow::anyhow!(
+-				"webIdentity token.request needs a JWT authentication policy on the route"
+-			)),
++			.ok_or_else(|| {
++				debug!(?source, "webIdentity token missing");
++				ProxyError::InvalidRequest
++			}),
+ 		AwsWebIdentityToken::Substrate { audiences } => req
+ 			.extensions()
+ 			.get::<ActorJwtMinter>()
+@@ -1156,9 +1219,12 @@ fn web_identity_source(
+ 				minter,
+ 				audiences: audiences.clone(),
+ 			})
+-			.ok_or(anyhow::anyhow!(
+-				"webIdentity token.substrate needs the substrateEgress policy on the route"
+-			)),
++			.ok_or_else(|| {
++				BackendAuthError::local(anyhow::anyhow!(
++					"webIdentity token.substrate needs the substrateEgress policy on the route"
++				))
++				.into()
++			}),
+ 	}
+ }
+ 
+@@ -1173,38 +1239,52 @@ struct WebIdentityToken {
+ }
+ 
+ impl WebIdentitySource {
+-	async fn token(self) -> anyhow::Result<WebIdentityToken> {
++	async fn token(self) -> Result<WebIdentityToken, ProxyError> {
+ 		match self {
+-			// The route's JWT policy validated this token. A token can carry
+-			// claims STS reads, such as session tags, so each distinct token is
+-			// exchanged once.
+-			Self::Request(claims) => {
+-				let sub = claims
+-					.inner
++			// STS verifies the token, so its claims are read here without
++			// verification. As with oauthTokenExchange, an expired token gets the
++			// 401 clients use to refresh. A token can carry claims STS reads, such
++			// as session tags, so each distinct token is exchanged once.
++			Self::Request(jwt) => {
++				let inner = decode_claims(&jwt).map_err(|e| {
++					debug!(error = %e, "webIdentity token is not a JWT");
++					ProxyError::InvalidRequest
++				})?;
++				let expired = inner
++					.get("exp")
++					.and_then(serde_json::Value::as_f64)
++					.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
++				if expired {
++					return Err(ProxyError::JwtAuthenticationFailure(
++						crate::http::jwt::TokenError::Invalid(
++							jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
++						),
++					));
++				}
++				let sub = inner
+ 					.get("sub")
+ 					.and_then(|sub| sub.as_str())
+-					.ok_or(anyhow::anyhow!("the request's JWT has no sub claim"))?;
++					.ok_or_else(|| {
++						debug!("webIdentity token has no sub claim");
++						ProxyError::InvalidRequest
++					})?;
+ 				let default_session_name = session_name_from(sub);
+-				let digest = crate::crypto::digest::sha256(claims.jwt.expose_secret().as_bytes());
++				let digest = crate::crypto::digest::sha256(jwt.as_bytes());
+ 				Ok(WebIdentityToken {
+ 					cache_subject: format!("token#{}", hex::encode(digest)),
+ 					default_session_name,
+-					claims,
++					claims: crate::http::jwt::Claims {
++						inner,
++						jwt: SecretString::from(jwt),
++					},
+ 				})
+ 			},
+ 			// Substrate mints the same claims for an actor each time, so
+ 			// credentials are cached per actor. The minter caches the JWT too.
+-			// STS verifies it, so its claims are read here without verification.
+ 			Self::Substrate { minter, audiences } => {
+-				let jwt = minter
+-					.mint(audiences, WEB_IDENTITY_JWT_SECONDS)
+-					.await
+-					.map_err(|e| anyhow::anyhow!("minting the actor JWT: {e}"))?;
+-				let inner = jsonwebtoken::dangerous::insecure_decode::<
+-					serde_json::Map<String, serde_json::Value>,
+-				>(&jwt)
+-				.map_err(|e| anyhow::anyhow!("decoding the actor JWT: {e}"))?
+-				.claims;
++				let jwt = minter.mint(audiences, WEB_IDENTITY_JWT_SECONDS).await?;
++				let inner = decode_claims(&jwt)
++					.map_err(|e| BackendAuthError::local(anyhow::anyhow!("decoding the actor JWT: {e}")))?;
+ 				let identity = minter.identity();
+ 				Ok(WebIdentityToken {
+ 					claims: crate::http::jwt::Claims {
+@@ -1243,6 +1323,13 @@ fn resolve_web_identity_session_name(
+ 	name.resolve_with(&exec)
+ }
+ 
++/// The claims of a JWT, without verifying it.
++fn decode_claims(
++	jwt: &str,
++) -> jsonwebtoken::errors::Result<serde_json::Map<String, serde_json::Value>> {
++	Ok(jsonwebtoken::dangerous::insecure_decode(jwt)?.claims)
++}
++
+ /// `name` as AWS allows a session name: at most 64 characters from
+ /// `[\w+=,.@-]`, with any other character replaced by `.`.
+ fn session_name_from(name: &str) -> String {
+@@ -1373,6 +1460,10 @@ mod web_identity_tests {
+ 				Some(vec!["a", "b"]),
+ 			),
+ 			(serde_json::json!({"request": {}}), None),
++			(
++				serde_json::json!({"request": {"source": {"header": {"name": "x-id-token"}}}}),
++				None,
++			),
+ 		] {
+ 			let auth: AwsAuth = serde_json::from_value(serde_json::json!({
+ 				"region": "us-west-2",
+@@ -1386,7 +1477,7 @@ mod web_identity_tests {
+ 			assert!(web_identity.session_name.is_none());
+ 			let audiences = match web_identity.token {
+ 				AwsWebIdentityToken::Substrate { audiences } => Some(audiences),
+-				AwsWebIdentityToken::Request {} => None,
++				AwsWebIdentityToken::Request { .. } => None,
+ 			};
+ 			assert_eq!(
+ 				audiences,
+@@ -1397,21 +1488,22 @@ mod web_identity_tests {
+ 	}
+ 
+ 	#[test]
+-	fn web_identity_duration_seconds() {
++	fn web_identity_duration() {
+ 		for (duration, want) in [
+ 			(serde_json::Value::Null, Some(None)),
+-			(serde_json::json!(900), Some(Some(900))),
+-			(serde_json::json!(43200), Some(Some(43200))),
+-			(serde_json::json!(899), None),
+-			(serde_json::json!(43201), None),
++			(serde_json::json!("15m"), Some(Some(900))),
++			(serde_json::json!("12h"), Some(Some(43200))),
++			(serde_json::json!("899s"), None),
++			(serde_json::json!("12h1s"), None),
++			(serde_json::json!("900500ms"), None),
+ 		] {
+ 			let got = serde_json::from_value::<AwsWebIdentity>(serde_json::json!({
+ 				"roleArn": "arn:aws:iam::123456789012:role/actor",
+ 				"token": {"substrate": {}},
+-				"durationSeconds": duration,
++				"duration": duration,
+ 			}))
+ 			.ok()
+-			.map(|web_identity| web_identity.duration_seconds);
++			.map(|web_identity| web_identity.duration.map(|d| d.as_secs()));
+ 			assert_eq!(got, want, "{duration}");
+ 		}
+ 	}
+@@ -1423,44 +1515,157 @@ mod web_identity_tests {
+ 		}
+ 	}
+ 
++	/// An unsigned JWT with these claims; only STS checks the signature.
++	fn jwt(claims: serde_json::Value) -> String {
++		use base64::Engine;
++		let encode =
++			|v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
++		format!(
++			"{}.{}.sig",
++			encode(serde_json::json!({"alg": "RS256", "typ": "JWT"})),
++			encode(claims)
++		)
++	}
++
+ 	#[tokio::test]
+ 	async fn web_identity_request_token() {
++		let exp = jsonwebtoken::get_current_timestamp() + 600;
++		let alice = jwt(serde_json::json!({"sub": "user:alice@example.com", "exp": exp}));
++		let expired = jwt(serde_json::json!({"sub": "user:alice@example.com", "exp": 1}));
++		let no_sub = jwt(serde_json::json!({"exp": exp}));
++		let bearer = |token: &str| ("authorization", format!("Bearer {token}"));
++		let default_source = serde_json::json!({"request": {}});
++		let header_source =
++			serde_json::json!({"request": {"source": {"header": {"name": "x-id-token"}}}});
++		enum Want {
++			Token,
++			InvalidRequest,
++			Expired,
++		}
++		for (name, token, headers, want) in [
++			("bearer", &default_source, vec![bearer(&alice)], Want::Token),
++			("no token", &default_source, vec![], Want::InvalidRequest),
++			(
++				"not a JWT",
++				&default_source,
++				vec![bearer("abc")],
++				Want::InvalidRequest,
++			),
++			(
++				"expired",
++				&default_source,
++				vec![bearer(&expired)],
++				Want::Expired,
++			),
++			(
++				"no sub",
++				&default_source,
++				vec![bearer(&no_sub)],
++				Want::InvalidRequest,
++			),
++			(
++				"configured header",
++				&header_source,
++				vec![("x-id-token", alice.clone())],
++				Want::Token,
++			),
++			(
++				"configured header, token in authorization",
++				&header_source,
++				vec![bearer(&alice)],
++				Want::InvalidRequest,
++			),
++		] {
++			let web_identity: AwsWebIdentity = serde_json::from_value(serde_json::json!({
++				"roleArn": "arn:aws:iam::123456789012:role/user",
++				"token": token,
++			}))
++			.unwrap();
++			let mut req = request(None);
++			for (header, value) in headers {
++				req.headers_mut().insert(header, value.parse().unwrap());
++			}
++			let got = match web_identity_source(&web_identity, &req) {
++				Ok(source) => source.token().await,
++				Err(e) => Err(e),
++			};
++			match (want, got) {
++				(Want::Token, Ok(token)) => {
++					assert_eq!(
++						token.default_session_name, "user.alice@example.com",
++						"{name}"
++					);
++					assert_eq!(
++						token.cache_subject,
++						format!(
++							"token#{}",
++							hex::encode(crate::crypto::digest::sha256(alice.as_bytes()))
++						),
++						"{name}"
++					);
++				},
++				(Want::InvalidRequest, Err(ProxyError::InvalidRequest)) => {},
++				(Want::Expired, Err(ProxyError::JwtAuthenticationFailure(_))) => {},
++				(_, got) => panic!("{name}: got {:?}", got.map(|t| t.cache_subject)),
++			}
++		}
++	}
++
++	#[test]
++	fn web_identity_request_token_stripped_by_jwt_auth() {
++		// A JWT policy without preserveToken leaves only the validated claims.
+ 		let web_identity: AwsWebIdentity = serde_json::from_value(serde_json::json!({
+ 			"roleArn": "arn:aws:iam::123456789012:role/user",
+ 			"token": {"request": {}},
+ 		}))
+ 		.unwrap();
+ 		let mut req = request(None);
+-		assert!(web_identity_source(&web_identity, &req).is_err());
+-
+ 		req.extensions_mut().insert(claims(
+-			serde_json::json!({"iss": "https://idp.example.com", "sub": "user:alice@example.com"}),
++			serde_json::json!({"sub": "user:alice@example.com"}),
+ 			"a.b.c",
+ 		));
+-		let token = web_identity_source(&web_identity, &req)
+-			.unwrap()
+-			.token()
+-			.await
+-			.unwrap();
+-		assert_eq!(token.default_session_name, "user.alice@example.com");
++		assert!(matches!(
++			web_identity_source(&web_identity, &req),
++			Err(ProxyError::InvalidRequest)
++		));
++	}
++
++	#[test]
++	fn web_identity_errors_map_like_their_token_source() {
++		let request: AwsWebIdentityToken =
++			serde_json::from_value(serde_json::json!({"request": {}})).unwrap();
++		let substrate: AwsWebIdentityToken =
++			serde_json::from_value(serde_json::json!({"substrate": {}})).unwrap();
++		let sts = |code: Option<&str>| {
++			anyhow::Error::new(StsError {
++				code: code.map(String::from),
++				message: "test".to_owned(),
++			})
++		};
++		for (code, want_request, want_substrate) in [
++			(Some("InvalidIdentityToken"), 400, 403),
++			(Some("IDPRejectedClaim"), 400, 403),
++			(Some("AccessDenied"), 400, 403),
++			(Some("ExpiredTokenException"), 401, 403),
++			(Some("Throttling"), 502, 503),
++			(Some("IDPCommunicationError"), 502, 503),
++			(None, 502, 503),
++			(Some("RegionDisabledException"), 500, 500),
++		] {
++			for (token, want) in [(&request, want_request), (&substrate, want_substrate)] {
++				let got = status(web_identity_error(token, sts(code)));
++				assert_eq!(got, want, "{code:?} {token:?}");
++			}
++		}
++		// Anything else is the gateway's own failure.
+ 		assert_eq!(
+-			token.cache_subject,
+-			format!(
+-				"token#{}",
+-				hex::encode(crate::crypto::digest::sha256(b"a.b.c"))
+-			)
++			status(web_identity_error(&request, anyhow::anyhow!("x"))),
++			500
+ 		);
++	}
+ 
+-		req
+-			.extensions_mut()
+-			.insert(claims(serde_json::json!({}), "a.b.c"));
+-		assert!(
+-			web_identity_source(&web_identity, &req)
+-				.unwrap()
+-				.token()
+-				.await
+-				.is_err()
+-		);
++	fn status(error: ProxyError) -> u16 {
++		error.into_response_with_grpc(false).status().as_u16()
+ 	}
+ 
+ 	#[test]
+diff --git a/crates/agentgateway/src/http/auth/mod.rs b/crates/agentgateway/src/http/auth/mod.rs
+index 7a3c992210..0b0ecb9b3a 100644
+--- a/crates/agentgateway/src/http/auth/mod.rs
++++ b/crates/agentgateway/src/http/auth/mod.rs
+@@ -432,9 +432,7 @@ pub async fn apply_late_backend_auth(
+ 		return Ok(());
+ 	};
+ 
+-	aws::sign_request(client, req, aws_auth)
+-		.await
+-		.map_err(ProxyError::BackendAuthenticationFailed)
++	aws::sign_request(client, req, aws_auth).await
+ }
+ 
+ #[apply(schema!)]
+diff --git a/schema/admin.json b/schema/admin.json
+index 4299e2d16b..6d5c7dc996 100644
+--- a/schema/admin.json
++++ b/schema/admin.json
+@@ -2165,6 +2165,33 @@
+             "region"
+           ]
+         },
++        {
++          "description": "Sign with credentials from STS AssumeRoleWithWebIdentity, exchanging a JWT\nfrom `webIdentity.token`, so the gateway needs no AWS credentials of its\nown. Credentials are cached per token subject until shortly before they\nexpire.",
++          "type": "object",
++          "properties": {
++            "webIdentity": {
++              "$ref": "#/$defs/AwsWebIdentity"
++            },
++            "serviceName": {
++              "description": "AWS SigV4 signing service name (for example, \"s3\").",
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "region": {
++              "description": "AWS SigV4 signing region, also used for STS.",
++              "type": [
++                "string",
++                "null"
++              ]
++            }
++          },
++          "additionalProperties": false,
++          "required": [
++            "webIdentity"
++          ]
++        },
+         {
+           "description": "Use implicit AWS authentication (environment variables, IAM roles, etc.)",
+           "type": "object",
+@@ -2199,15 +2226,19 @@
+         }
+       ]
+     },
+-    "AwsAssumeRole": {
++    "AwsWebIdentity": {
+       "type": "object",
+       "properties": {
+         "roleArn": {
+-          "description": "AWS IAM role ARN to assume.",
++          "description": "AWS IAM role ARN to assume. Its trust policy names the IAM OIDC provider\nfor the token's issuer.",
+           "type": "string"
+         },
++        "token": {
++          "description": "The JWT to exchange.",
++          "$ref": "#/$defs/AwsWebIdentityToken"
++        },
+         "sessionName": {
+-          "description": "Custom session name (RoleSessionName) for CloudTrail and Cost & Usage Report\nattribution. Either a static string or `{expression: ...}` with a CEL\nexpression evaluated against each request. Max 64 chars, matching\n`[\\w+=,.@-]`. If unset, the AWS SDK generates a random session name.",
++          "description": "Session name (RoleSessionName). Either a static string or\n`{expression: ...}` with a CEL expression evaluated against each request,\nwhere `jwt` holds the claims of the token being exchanged, for example\n`jwt.sub.replace(\"/\", \".\")`. Max 64 chars, matching `[\\w+=,.@-]`. If\nunset, `request` names the session after the token's `sub`, and\n`substrate` names it `<atespace>.<name>` after the actor.",
+           "anyOf": [
+             {
+               "$ref": "#/$defs/AwsSessionName"
+@@ -2217,15 +2248,8 @@
+             }
+           ]
+         },
+-        "tags": {
+-          "description": "Session tags passed to STS AssumeRole for cost attribution. Once activated as\ncost allocation tags, each tag surfaces in the AWS Cost & Usage Report under\n`resourceTags/user:TagKey`. A tag value is either static (`value`) or a CEL\nexpression evaluated against each request (`expression`).",
+-          "type": "array",
+-          "items": {
+-            "$ref": "#/$defs/AwsSessionTag"
+-          }
+-        },
+-        "externalId": {
+-          "description": "Set when the role's trust policy requires `sts:ExternalId`. 2-1224 chars,\nmatching `[\\w+=,.@:/-]`.",
++        "duration": {
++          "description": "Lifetime of the credentials STS issues (DurationSeconds), in whole seconds\nfrom 15m to 12h, and at most the role's maximum session duration. If\nunset, STS issues them for one hour.",
+           "type": [
+             "string",
+             "null"
+@@ -2234,7 +2258,71 @@
+       },
+       "additionalProperties": false,
+       "required": [
+-        "roleArn"
++        "roleArn",
++        "token"
++      ]
++    },
++    "AwsWebIdentityToken": {
++      "description": "Where the JWT that `webIdentity` exchanges comes from.",
++      "oneOf": [
++        {
++          "description": "A JWT read from the incoming request. STS validates it; the gateway only\nchecks that it has not expired. Each distinct token is exchanged once.",
++          "type": "object",
++          "properties": {
++            "request": {
++              "type": "object",
++              "properties": {
++                "source": {
++                  "description": "Where the token is read from in the incoming request. Defaults to the\nAuthorization Bearer header. A JWT authentication policy on the route\nremoves the token from its location unless it sets `preserveToken`.",
++                  "$ref": "#/$defs/AuthorizationLocation",
++                  "default": {
++                    "header": {
++                      "name": "authorization",
++                      "prefix": "Bearer "
++                    }
++                  }
++                }
++              },
++              "additionalProperties": false,
++              "required": [
++                "source"
++              ]
++            }
++          },
++          "required": [
++            "request"
++          ],
++          "additionalProperties": false
++        },
++        {
++          "description": "A JWT for the Substrate actor that sent the request, minted by the\nroute's substrateEgress policy. Credentials are cached per actor.",
++          "type": "object",
++          "properties": {
++            "substrate": {
++              "type": "object",
++              "properties": {
++                "audiences": {
++                  "description": "Audiences of the actor JWT: the OIDC provider's client IDs.",
++                  "type": "array",
++                  "items": {
++                    "type": "string"
++                  },
++                  "default": [
++                    "sts.amazonaws.com"
++                  ]
++                }
++              },
++              "additionalProperties": false,
++              "required": [
++                "audiences"
++              ]
++            }
++          },
++          "required": [
++            "substrate"
++          ],
++          "additionalProperties": false
++        }
+       ]
+     },
+     "AwsSessionName": {
+@@ -2259,6 +2347,44 @@
+         }
+       ]
+     },
++    "AwsAssumeRole": {
++      "type": "object",
++      "properties": {
++        "roleArn": {
++          "description": "AWS IAM role ARN to assume.",
++          "type": "string"
++        },
++        "sessionName": {
++          "description": "Custom session name (RoleSessionName) for CloudTrail and Cost & Usage Report\nattribution. Either a static string or `{expression: ...}` with a CEL\nexpression evaluated against each request. Max 64 chars, matching\n`[\\w+=,.@-]`. If unset, the AWS SDK generates a random session name.",
++          "anyOf": [
++            {
++              "$ref": "#/$defs/AwsSessionName"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "tags": {
++          "description": "Session tags passed to STS AssumeRole for cost attribution. Once activated as\ncost allocation tags, each tag surfaces in the AWS Cost & Usage Report under\n`resourceTags/user:TagKey`. A tag value is either static (`value`) or a CEL\nexpression evaluated against each request (`expression`).",
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/AwsSessionTag"
++          }
++        },
++        "externalId": {
++          "description": "Set when the role's trust policy requires `sts:ExternalId`. 2-1224 chars,\nmatching `[\\w+=,.@:/-]`.",
++          "type": [
++            "string",
++            "null"
++          ]
++        }
++      },
++      "additionalProperties": false,
++      "required": [
++        "roleArn"
++      ]
++    },
+     "AwsSessionTag": {
+       "description": "An AWS STS session tag passed to AssumeRole for cost attribution.\nExactly one of `value` and `expression` must be set.",
+       "type": "object",
+diff --git a/schema/config.json b/schema/config.json
+index 88ab62f6ae..31f2c08771 100644
+--- a/schema/config.json
++++ b/schema/config.json
+@@ -4062,6 +4062,33 @@
+             "secretAccessKey"
+           ]
+         },
++        {
++          "description": "Sign with credentials from STS AssumeRoleWithWebIdentity, exchanging a JWT\nfrom `webIdentity.token`, so the gateway needs no AWS credentials of its\nown. Credentials are cached per token subject until shortly before they\nexpire.",
++          "type": "object",
++          "properties": {
++            "webIdentity": {
++              "$ref": "#/$defs/AwsWebIdentity"
++            },
++            "serviceName": {
++              "description": "AWS SigV4 signing service name (for example, \"s3\").",
++              "type": [
++                "string",
++                "null"
++              ]
++            },
++            "region": {
++              "description": "AWS SigV4 signing region, also used for STS.",
++              "type": [
++                "string",
++                "null"
++              ]
++            }
++          },
++          "additionalProperties": false,
++          "required": [
++            "webIdentity"
++          ]
++        },
+         {
+           "description": "Use implicit AWS authentication (environment variables, IAM roles, etc.)",
+           "type": "object",
+@@ -4096,15 +4123,19 @@
+         }
+       ]
+     },
+-    "AwsAssumeRole": {
++    "AwsWebIdentity": {
+       "type": "object",
+       "properties": {
+         "roleArn": {
+-          "description": "AWS IAM role ARN to assume.",
++          "description": "AWS IAM role ARN to assume. Its trust policy names the IAM OIDC provider\nfor the token's issuer.",
+           "type": "string"
+         },
++        "token": {
++          "description": "The JWT to exchange.",
++          "$ref": "#/$defs/AwsWebIdentityToken"
++        },
+         "sessionName": {
+-          "description": "Custom session name (RoleSessionName) for CloudTrail and Cost & Usage Report\nattribution. Either a static string or `{expression: ...}` with a CEL\nexpression evaluated against each request. Max 64 chars, matching\n`[\\w+=,.@-]`. If unset, the AWS SDK generates a random session name.",
++          "description": "Session name (RoleSessionName). Either a static string or\n`{expression: ...}` with a CEL expression evaluated against each request,\nwhere `jwt` holds the claims of the token being exchanged, for example\n`jwt.sub.replace(\"/\", \".\")`. Max 64 chars, matching `[\\w+=,.@-]`. If\nunset, `request` names the session after the token's `sub`, and\n`substrate` names it `<atespace>.<name>` after the actor.",
+           "anyOf": [
+             {
+               "$ref": "#/$defs/AwsSessionName"
+@@ -4114,15 +4145,8 @@
+             }
+           ]
+         },
+-        "tags": {
+-          "description": "Session tags passed to STS AssumeRole for cost attribution. Once activated as\ncost allocation tags, each tag surfaces in the AWS Cost & Usage Report under\n`resourceTags/user:TagKey`. A tag value is either static (`value`) or a CEL\nexpression evaluated against each request (`expression`).",
+-          "type": "array",
+-          "items": {
+-            "$ref": "#/$defs/AwsSessionTag"
+-          }
+-        },
+-        "externalId": {
+-          "description": "Set when the role's trust policy requires `sts:ExternalId`. 2-1224 chars,\nmatching `[\\w+=,.@:/-]`.",
++        "duration": {
++          "description": "Lifetime of the credentials STS issues (DurationSeconds), in whole seconds\nfrom 15m to 12h, and at most the role's maximum session duration. If\nunset, STS issues them for one hour.",
+           "type": [
+             "string",
+             "null"
+@@ -4131,7 +4155,65 @@
+       },
+       "additionalProperties": false,
+       "required": [
+-        "roleArn"
++        "roleArn",
++        "token"
++      ]
++    },
++    "AwsWebIdentityToken": {
++      "description": "Where the JWT that `webIdentity` exchanges comes from.",
++      "oneOf": [
++        {
++          "description": "A JWT read from the incoming request. STS validates it; the gateway only\nchecks that it has not expired. Each distinct token is exchanged once.",
++          "type": "object",
++          "properties": {
++            "request": {
++              "type": "object",
++              "properties": {
++                "source": {
++                  "description": "Where the token is read from in the incoming request. Defaults to the\nAuthorization Bearer header. A JWT authentication policy on the route\nremoves the token from its location unless it sets `preserveToken`.",
++                  "$ref": "#/$defs/AuthorizationLocation",
++                  "default": {
++                    "header": {
++                      "name": "authorization",
++                      "prefix": "Bearer "
++                    }
++                  }
++                }
++              },
++              "additionalProperties": false
++            }
++          },
++          "required": [
++            "request"
++          ],
++          "additionalProperties": false
++        },
++        {
++          "description": "A JWT for the Substrate actor that sent the request, minted by the\nroute's substrateEgress policy. Credentials are cached per actor.",
++          "type": "object",
++          "properties": {
++            "substrate": {
++              "type": "object",
++              "properties": {
++                "audiences": {
++                  "description": "Audiences of the actor JWT: the OIDC provider's client IDs.",
++                  "type": "array",
++                  "items": {
++                    "type": "string"
++                  },
++                  "default": [
++                    "sts.amazonaws.com"
++                  ]
++                }
++              },
++              "additionalProperties": false
++            }
++          },
++          "required": [
++            "substrate"
++          ],
++          "additionalProperties": false
++        }
+       ]
+     },
+     "AwsSessionName": {
+@@ -4156,6 +4238,44 @@
+         }
+       ]
+     },
++    "AwsAssumeRole": {
++      "type": "object",
++      "properties": {
++        "roleArn": {
++          "description": "AWS IAM role ARN to assume.",
++          "type": "string"
++        },
++        "sessionName": {
++          "description": "Custom session name (RoleSessionName) for CloudTrail and Cost & Usage Report\nattribution. Either a static string or `{expression: ...}` with a CEL\nexpression evaluated against each request. Max 64 chars, matching\n`[\\w+=,.@-]`. If unset, the AWS SDK generates a random session name.",
++          "anyOf": [
++            {
++              "$ref": "#/$defs/AwsSessionName"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "tags": {
++          "description": "Session tags passed to STS AssumeRole for cost attribution. Once activated as\ncost allocation tags, each tag surfaces in the AWS Cost & Usage Report under\n`resourceTags/user:TagKey`. A tag value is either static (`value`) or a CEL\nexpression evaluated against each request (`expression`).",
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/AwsSessionTag"
++          }
++        },
++        "externalId": {
++          "description": "Set when the role's trust policy requires `sts:ExternalId`. 2-1224 chars,\nmatching `[\\w+=,.@:/-]`.",
++          "type": [
++            "string",
++            "null"
++          ]
++        }
++      },
++      "additionalProperties": false,
++      "required": [
++        "roleArn"
++      ]
++    },
+     "AwsSessionTag": {
+       "description": "An AWS STS session tag passed to AssumeRole for cost attribution.\nExactly one of `value` and `expression` must be set.",
+       "type": "object",
+diff --git a/schema/config.md b/schema/config.md
+index 0830cccf3c..2b065a9537 100644
+--- a/schema/config.md
++++ b/schema/config.md
+@@ -7621,6 +7621,26 @@ These types are used by many fields. Fields of these types link here instead of
+ |`<BackendAuth>.aws.region`|string||
+ |`<BackendAuth>.aws.sessionToken`|string||
+ |`<BackendAuth>.aws.serviceName`|string|AWS SigV4 signing service name (for example, "bedrock", "bedrock-agentcore", or "execute-api").|
++|`<BackendAuth>.aws.webIdentity`|object||
++|`<BackendAuth>.aws.webIdentity.roleArn`|string|AWS IAM role ARN to assume. Its trust policy names the IAM OIDC provider<br>for the token's issuer.|
++|`<BackendAuth>.aws.webIdentity.token`|object|The JWT to exchange.<br>Exactly one of request or substrate may be set.|
++|`<BackendAuth>.aws.webIdentity.token.request`|object|A JWT read from the incoming request. STS validates it; the gateway only<br>checks that it has not expired. Each distinct token is exchanged once.|
++|`<BackendAuth>.aws.webIdentity.token.request.source`|object|Where the token is read from in the incoming request. Defaults to the<br>Authorization Bearer header. A JWT authentication policy on the route<br>removes the token from its location unless it sets `preserveToken`.<br>Exactly one of header, queryParameter, cookie, or expression may be set.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.header`|object|Read the credential from an HTTP header.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.header.name`|string|Header name containing the credential.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.header.prefix`|string|Prefix to remove from the header value before validation, such as `Bearer ` or `Basic `.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.queryParameter`|object|Read the credential from a URL query parameter.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.queryParameter.name`|string|Query parameter name containing the credential.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.cookie`|object|Read the credential from a request cookie.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.cookie.name`|string|Cookie name containing the credential.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.expression`|string|Read the credential from a CEL expression evaluated against the incoming request.<br>CEL expression that returns the credential string. This location can extract credentials but cannot insert them.|
++|`<BackendAuth>.aws.webIdentity.token.substrate`|object|A JWT for the Substrate actor that sent the request, minted by the<br>route's substrateEgress policy. Credentials are cached per actor.|
++|`<BackendAuth>.aws.webIdentity.token.substrate.audiences`|[]string|Audiences of the actor JWT: the OIDC provider's client IDs.|
++|`<BackendAuth>.aws.webIdentity.sessionName`|string|Session name (RoleSessionName). Either a static string or<br>`{expression: ...}` with a CEL expression evaluated against each request,<br>where `jwt` holds the claims of the token being exchanged, for example<br>`jwt.sub.replace("/", ".")`. Max 64 chars, matching `[\w+=,.@-]`. If<br>unset, `request` names the session after the token's `sub`, and<br>`substrate` names it `<atespace>.<name>` after the actor.|
++|`<BackendAuth>.aws.webIdentity.sessionName.expression`|string|CEL expression evaluated against each request to produce the session<br>name, for example `jwt.sub` or `request.headers["x-team"]`. If the<br>expression does not produce a valid session name at request time, the<br>request is rejected.|
++|`<BackendAuth>.aws.webIdentity.duration`|string|Lifetime of the credentials STS issues (DurationSeconds), in whole seconds<br>from 15m to 12h, and at most the role's maximum session duration. If<br>unset, STS issues them for one hour.|
++|`<BackendAuth>.aws.serviceName`|string|AWS SigV4 signing service name (for example, "s3").|
++|`<BackendAuth>.aws.region`|string|AWS SigV4 signing region, also used for STS.|
+ |`<BackendAuth>.aws.region`|string|AWS SigV4 signing region (for example, "us-east-1"). If unset, typed AWS<br>backends may provide this automatically; otherwise the ambient AWS region<br>is used.|
+ |`<BackendAuth>.aws.assumeRole`|object|Optional AWS STS role to assume before signing requests.|
+ |`<BackendAuth>.aws.assumeRole.roleArn`|string|AWS IAM role ARN to assume.|
+-- 
+2.52.0
+
