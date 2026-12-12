@@ -130,35 +130,102 @@ The patched gateway signs whichever of these the request carries. It refuses onl
 
 ## The signing route
 
-The egress gateway's configuration is a static AgentGateway file in ConfigMap `atenet-egress-agentgateway-config`. Substrate's chart doesn't expose routes or backend auth, so `scripts/72-gateway-config.sh web-identity` adds the route (walkthrough 9.3). It's a copy of the HTTPS listener's catch-all route, placed ahead of it and limited to the S3 hosts:
+The egress gateway's configuration is a static AgentGateway file, `config.yaml` in ConfigMap `atenet-egress-agentgateway-config` in `ate-system`. Substrate's chart doesn't expose routes or backend auth, so `scripts/72-gateway-config.sh web-identity` adds the route (walkthrough 9.3). It's a copy of the HTTPS listener's catch-all route, placed ahead of it and limited to the S3 hosts.
+
+This is the HTTPS listener as the walkthrough deploys it, with the signing route. Everything else in the file is what Substrate shipped. The comments mark what the route copies from the catch-all route and what it adds:
 
 ```yaml
-name: aws-s3-signing
-hostnames: ["*.s3.us-west-2.amazonaws.com", "s3.us-west-2.amazonaws.com"]
-policies:
-  substrateEgress: { ... }              # kept from the catch-all route
-  requestHeaderModifier:
-    remove: [authorization, x-amz-date, x-amz-security-token]
-backends:
-- dynamic: {}                           # the catch-all's backend
-  policies:
-    backendTLS: { ... }                 # kept from the catch-all route
-    backendAuth:
-      aws:
-        region: us-west-2
-        serviceName: s3
-        webIdentity:
-          roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
-          token:
-            substrate:
-              audiences: [sts.amazonaws.com]
+binds:
+- mode: internal
+  protocol: AUTO
+  listeners:
+  - protocol: HTTPS
+    tls:                                 # the gateway terminates the actor's TLS with its own CA
+      mode: dynamicCa
+      cert: /run/egress-mitm/tls.crt
+      key: /run/egress-mitm/tls.key
+    routes:
+    - name: aws-s3-signing               # added: matched before the catch-all
+      hostnames:
+      - '*.s3.us-west-2.amazonaws.com'
+      - s3.us-west-2.amazonaws.com
+      policies:
+        substrateEgress:                 # copied: actor identity, egress policy, JWT minter
+          host: api.ate-system.svc:443
+          policies:
+            backendTLS:
+              cert: /run/podidentity.podcert.ate.dev/credential-bundle.pem
+              key: /run/podidentity.podcert.ate.dev/credential-bundle.pem
+              root: /run/servicedns.podcert.ate.dev/trust-bundle.pem
+          credentialProviders:
+          - uriAuthority: k8s.io
+            target:
+              host: k8s-credential-provider.ate-system.svc:50051
+              policies:
+                backendTLS:
+                  cert: /run/podidentity.podcert.ate.dev/credential-bundle.pem
+                  key: /run/podidentity.podcert.ate.dev/credential-bundle.pem
+                  root: /run/servicedns.podcert.ate.dev/trust-bundle.pem
+        requestHeaderModifier:           # added: drop the SDK's placeholder signature
+          remove: [authorization, x-amz-date, x-amz-security-token]
+      backends:
+      - dynamic: {}                      # copied: connect to the host the actor dialed
+        policies:
+          backendTLS:                    # copied: verify S3's certificate
+            root: /etc/ssl/certs/ca-certificates.crt
+          backendAuth:                   # added: the patch's webIdentity
+            aws:
+              region: us-west-2
+              serviceName: s3
+              webIdentity:
+                roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
+                token:
+                  substrate:
+                    audiences: [sts.amazonaws.com]
+    # - the catch-all route, as shipped: the same policies and backend, no hostnames, no backendAuth
+  # - the HTTP and TLS listeners, as shipped
 ```
 
 - **`substrateEgress`** is what the catch-all route already runs for every actor connection: it identifies the actor, checks its egress policy, and applies its effects. Keeping it means the signing route can't be used to reach S3 by an actor whose egress policy doesn't allow it.
 - **`requestHeaderModifier`** removes the SDK's signature headers before the gateway signs.
 - **`backendAuth.aws.webIdentity`** is new in the patch. It names the role and where the JWT comes from; there are no keys in the configuration. `token.substrate` mints the actor's JWT with audience `sts.amazonaws.com`. `webIdentity` itself isn't specific to Substrate: `token.request` exchanges the caller's own JWT instead ([Other token sources](#other-token-sources)). `roleArn` is the IAM role to assume, not the actor's identity. `AssumeRoleWithWebIdentity` requires the caller to name a role, and AWS's OIDC federation has no mapping from a JWT to a role: the role's trust policy only decides whether this JWT may assume it. The broker names the same role in its `ROLE_ARN` variable. One role serves every actor, because each session carries its actor's `sub`, and through `${sub}` the role's policy gives each session its own prefix. Without `sessionName`, the gateway names each session `<atespace>.<name>`. With it, a fixed name or a CEL expression over the actor JWT's claims names it (see [the next section](#how-the-gateway-names-each-actors-session)). A different role per actor would need a mapping on the Substrate side, which is the per-actor policy in phase 3 of [the plan](gateway-federation-plan.md).
 
-The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. A supported way to configure this is phase 3 of [the plan](gateway-federation-plan.md).
+### The `backendAuth.aws` fields for web identity
+
+| Field | Required | What it does |
+|---|---|---|
+| `region` | yes, here | SigV4 signing region, and the region of the STS endpoint. Without it, AgentGateway looks for the gateway's own AWS configuration, which the egress gateway doesn't have. |
+| `serviceName` | yes, here | SigV4 signing service. Without it, AgentGateway signs a `dynamic` backend's requests for `bedrock`. |
+| `webIdentity.roleArn` | yes | The IAM role to assume. Its trust policy names the IAM OIDC provider for the token's issuer. |
+| `webIdentity.token` | yes | Where the JWT comes from: `substrate: {audiences}`, minted for the actor, with `audiences` defaulting to `[sts.amazonaws.com]`, or `request: {}`, the caller's JWT ([Other token sources](#other-token-sources)). |
+| `webIdentity.sessionName` | no | `RoleSessionName`: a fixed string, or `{expression: ...}` in CEL, where `jwt` holds the exchanged token's claims. Defaults to `<atespace>.<name>` for `substrate` and the token's `sub` for `request` ([naming](#how-the-gateway-names-each-actors-session)). |
+| `webIdentity.durationSeconds` | no | How long STS issues the credentials for: 900 to 43200, and at most the role's `MaxSessionDuration` (3600 for this POC's role). Defaults to one hour ([lifetimes](#how-the-gateway-holds-each-actors-credentials)). |
+
+A route with every option set looks like this. `scripts/72-gateway-config.sh` writes it with `SESSION_NAME_EXPR` and `DURATION_SECONDS`:
+
+```yaml
+backendAuth:
+  aws:
+    region: us-west-2
+    serviceName: s3
+    webIdentity:
+      roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
+      token:
+        substrate:
+          audiences: [sts.amazonaws.com]
+      sessionName:
+        expression: 'jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID'
+      durationSeconds: 900
+```
+
+```bash
+SESSION_NAME_EXPR='jwt["actor.ate.dev"].actorName + "@" + jwt["actor.ate.dev"].actorUID' DURATION_SECONDS=900 \
+  scripts/72-gateway-config.sh web-identity
+```
+
+To read the route back from the cluster, see [walkthrough 9.4](walkthrough.md#94-the-signing-route-a-role-no-keys). The script saves the whole file in `.state/egress-config.web-identity.yaml`.
+
+The script validates the file with the image the gateway runs before applying it, and `kubectl ate install` would put the shipped configuration back. So would `scripts/72-gateway-config.sh off`. A supported way to configure this is phase 3 of [the plan](gateway-federation-plan.md).
 
 ## How the gateway names each actor's session
 
