@@ -757,10 +757,15 @@ needs an AgentGateway checkout with patches/ applied (AGW_SRC; see the script's 
 	run "Sign with each actor's web identity" "scripts/72-gateway-config.sh web-identity" \
 		"Configuration is valid! (stock AgentGateway rejects webIdentity) · successfully rolled out"
 	cmd X <<'EOF'
-yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
+kubectl --context kind-aws-fed -n ate-system get configmap atenet-egress-agentgateway-config -o jsonpath='{.data.config\.yaml}' |
+  yq '.binds[].listeners[].routes[] | select(.name == "aws-s3-signing")
+    | del(.policies.substrateEgress.policies, .policies.substrateEgress.credentialProviders, .backends[0].policies.backendTLS)
+    | {"name": .name, "hostnames": .hostnames, "policies": .policies, "backends": .backends} | (.. | key) style="" | .. style=""'
 EOF
 	run "The signing route: a role, no keys" "$X" \
-		"aws: region, serviceName s3, webIdentity: the actor role's ARN, token.substrate with audience sts.amazonaws.com. No keys."
+		"the route in AgentGateway's config file (ConfigMap atenet-egress-agentgateway-config), TLS settings left out:
+the S3 hosts · substrateEgress (actor, egress policy, JWT minter) · removes the SDK's signature headers
+backendAuth.aws.webIdentity: the actor role's ARN, token.substrate with audience sts.amazonaws.com. No keys."
 	run "A template with placeholder keys" "TEMPLATE=s3-agent-signed scripts/60-deploy-actor.sh" \
 		"Creating ActorTemplate s3-agent-signed, then its golden snapshot (about a minute), or \"already exists\""
 	cmd X <<'EOF'

@@ -690,7 +690,7 @@ localhost:5001/agentgateway:awsfed-8e03973717@sha256:78d762c9c6e254abade8f77ca97
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
 
-- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor until a minute before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)). `durationSeconds` sets the credentials' lifetime, one hour by default ([how the gateway holds them](gateway-federation.md#how-the-gateway-holds-each-actors-credentials)).
+- adds `webIdentity` to `backendAuth.aws`, which exchanges a JWT at STS and signs with the result. With `token.substrate`, `substrateEgress` puts a minter for the request's actor on the request; the signer mints that actor's JWT, calls `AssumeRoleWithWebIdentity` (an unsigned call, so the gateway needs no AWS credentials), and caches the credentials per actor, getting new ones up to five minutes before they expire. The session is named `<atespace>.<actor>`, as the broker names it, unless the route's `sessionName` sets a fixed name or a CEL expression over the actor JWT's claims ([gateway-federation.md](gateway-federation.md#how-the-gateway-names-each-actors-session)). `token.request` exchanges the caller's own validated JWT instead, without Substrate ([Other token sources](gateway-federation.md#other-token-sources)). `durationSeconds` sets the credentials' lifetime, one hour by default ([how the gateway holds them](gateway-federation.md#how-the-gateway-holds-each-actors-credentials)).
 - signs the payload hash the client declared in `x-amz-content-sha256` (a SHA-256 digest, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`) instead of buffering the body. Chunk-signed uploads are refused.
 
 ### 9.2 Run it in the egress gateway and the router
@@ -719,30 +719,59 @@ Configuration is valid!
 configmap/atenet-egress-agentgateway-config configured
 deployment.apps/atenet-egress restarted
 deployment "atenet-egress" successfully rolled out
+rendered configuration: /Users/ceposta/go/src/github.com/agent-substrate/substrate-aws-federation/.state/egress-config.web-identity.yaml
 ```
 
 Look for: `Configuration is valid!`. Stock AgentGateway rejects this configuration: `data did not match any variant of untagged enum BackendAuthCompat`.
 
 ### 9.4 The signing route: a role, no keys
 
+The egress gateway's configuration is AgentGateway's own config file, which Substrate installs as `config.yaml` in the ConfigMap `atenet-egress-agentgateway-config`. There is no Substrate API for this route. 9.3 copied the HTTPS listener's catch-all route, limited the copy to the S3 hosts, added `backendAuth`, put it first so S3 requests match it, and replaced the ConfigMap. This reads the route back from the cluster, leaving out the TLS settings it shares with the catch-all route. The whole file is in `.state/egress-config.web-identity.yaml`.
+
 **[laptop]**
 
 ```bash
-yq '.binds[0].listeners[0].routes[0].backends[0].policies.backendAuth' .state/egress-config.web-identity.yaml
+kubectl --context kind-aws-fed -n ate-system get configmap atenet-egress-agentgateway-config -o jsonpath='{.data.config\.yaml}' |
+  yq '.binds[].listeners[].routes[] | select(.name == "aws-s3-signing")
+    | del(.policies.substrateEgress.policies, .policies.substrateEgress.credentialProviders, .backends[0].policies.backendTLS)
+    | {"name": .name, "hostnames": .hostnames, "policies": .policies, "backends": .backends} | (.. | key) style="" | .. style=""'
 ```
 
 ```yaml
-"aws":
-  "region": "us-west-2"
-  "serviceName": "s3"
-  "webIdentity":
-    "roleArn": "arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev"
-    "token":
-      "substrate":
-        "audiences": ["sts.amazonaws.com"]
+name: aws-s3-signing
+hostnames:
+  - '*.s3.us-west-2.amazonaws.com'
+  - s3.us-west-2.amazonaws.com
+policies:
+  substrateEgress:
+    host: api.ate-system.svc:443
+  requestHeaderModifier:
+    remove:
+      - authorization
+      - x-amz-date
+      - x-amz-security-token
+backends:
+  - dynamic: {}
+    policies:
+      backendAuth:
+        aws:
+          region: us-west-2
+          serviceName: s3
+          webIdentity:
+            roleArn: arn:aws:iam::606469916935:role/substrate-aws-fed-federation-ActorRole-aUT6u80ByLev
+            token:
+              substrate:
+                audiences:
+                  - sts.amazonaws.com
 ```
 
-Look for: the actor role from step 1, and `token.substrate`: the gateway mints the actor's JWT with the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix.
+Look for:
+
+- `substrateEgress`, as on the catch-all route. It identifies the actor from `atunnel`'s `worker-for-actor` certificate, applies the actor's egress policy, and gives `token.substrate` a minter for that actor's JWT. `webIdentity` with `token.substrate` fails on a route without it.
+- `requestHeaderModifier` removes the signature the actor's SDK made with its placeholder keys.
+- `backendAuth.aws.webIdentity`: the actor role from step 1, and `token.substrate`, so the gateway mints the actor's JWT with the audience the OIDC provider expects. No keys anywhere. One role serves every actor, because the JWT's `sub` decides the session and, through `${sub}` in the role's policy, the prefix. `sessionName` and `durationSeconds` are optional and go next to `roleArn` (`SESSION_NAME`, `SESSION_NAME_EXPR`, and `DURATION_SECONDS` in 9.3's script).
+
+`kubectl ate install` puts the shipped configuration back, and `scripts/72-gateway-config.sh off` does the same.
 
 ### 9.5 A template with placeholder keys
 
