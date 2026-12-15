@@ -2,8 +2,6 @@
 
 An Agent Substrate Actor calls S3 with credentials AWS issued to that Actor's own identity. AWS verifies a JWT that Substrate minted for the Actor, through an IAM OIDC provider that trusts Substrate's issuer. Substrate runs on a local kind cluster; nothing in AWS can reach the cluster.
 
-A [3½-minute video](demo/gateway-federation.mp4) shows gateway federation running end to end, recorded live from the gateway walkthrough (its steps were numbered 9.x then).
-
 The POC shows two ways to do it, named after where the AWS token exchange happens:
 
 | | Broker federation | Gateway federation |

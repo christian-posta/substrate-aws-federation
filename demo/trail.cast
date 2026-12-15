@@ -1,3 +1,0 @@
-{"version": 2, "width": 120, "height": 36, "timestamp": 1796946618, "env": {"SHELL": "/bin/zsh", "TERM": "xterm-256color"}}
-[0.012866, "o", "\u001b[36m$ ./walkthrough.sh trail 15\u001b[0m\r\n\r\n"]
-[8.313156, "o", "2026-12-10T23:46:49Z  ok                    user=actor/aws-fed/s3-signed-1        session=aws-fed.s3-signed-1  akid=ASIAY2NDMRED3C6LUXLU from=72.208.175.26\r\n2026-12-10T23:47:12Z  ok                    user=actor/aws-fed/s3-signed-2        session=aws-fed.s3-signed-2  akid=ASIAY2NDMREDSROZK4V5 from=72.208.175.26\r\n"]
