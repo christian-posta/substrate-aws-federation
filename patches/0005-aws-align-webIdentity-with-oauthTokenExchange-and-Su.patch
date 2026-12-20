@@ -1,8 +1,8 @@
-From a7c059869f3a463e7c6d39c5cba290acb9d61682 Mon Sep 17 00:00:00 2001
+From 4f8a711afb0940a87d94dfea31be4f4262eef6ec Mon Sep 17 00:00:00 2001
 From: Christian Posta <christian.posta@gmail.com>
 Date: Sat, 12 Dec 2026 12:22:54 -0700
-Subject: [PATCH] aws: align webIdentity with oauthTokenExchange and Substrate
- egress
+Subject: [PATCH 5/5] aws: align webIdentity with oauthTokenExchange and
+ Substrate egress
 
 token.request reads the JWT from source, an AuthorizationLocation that
 defaults to the Authorization Bearer header, as oauthTokenExchange reads
@@ -32,7 +32,7 @@ Signed-off-by: Christian Posta <christian.posta@gmail.com>
  5 files changed, 636 insertions(+), 167 deletions(-)
 
 diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
-index 178baba70b..b565620e80 100644
+index 843fe22752..8f698841ca 100644
 --- a/crates/agentgateway/src/http/auth/aws.rs
 +++ b/crates/agentgateway/src/http/auth/aws.rs
 @@ -19,6 +19,7 @@ use super::BackendAuthError;
@@ -254,27 +254,28 @@ index 178baba70b..b565620e80 100644
  	if let (Some(assume_role), Some(cache)) = (aws_auth.assume_role(), aws_auth.assume_role_cache()) {
  		load_assumed_credentials(
  			client,
-@@ -1101,15 +1110,13 @@ async fn load_web_identity_credentials(
- 				.assume_role_with_web_identity()
- 				.role_arn(&web_identity.role_arn)
- 				.role_session_name(&session_name)
--				.set_duration_seconds(web_identity.duration_seconds)
-+				.set_duration_seconds(web_identity.duration.map(|d| d.as_secs() as i32))
- 				.web_identity_token(jwt.expose_secret())
- 				.send()
- 				.await
--				.map_err(|e| {
--					anyhow::anyhow!(
--						"AssumeRoleWithWebIdentity: {}",
--						aws_sdk_sts::error::DisplayErrorContext(&e)
--					)
-+				.map_err(|e| StsError {
-+					code: aws_sdk_sts::error::ProvideErrorMetadata::code(&e).map(String::from),
-+					message: aws_sdk_sts::error::DisplayErrorContext(&e).to_string(),
- 				})?;
+@@ -1104,16 +1113,14 @@ async fn load_web_identity_credentials(
+ 					.assume_role_with_web_identity()
+ 					.role_arn(&web_identity.role_arn)
+ 					.role_session_name(&session_name)
+-					.set_duration_seconds(web_identity.duration_seconds)
++					.set_duration_seconds(web_identity.duration.map(|d| d.as_secs() as i32))
+ 					.web_identity_token(jwt.expose_secret())
+ 					.send(),
+ 			)
+ 			.await
+-			.map_err(|e| {
+-				anyhow::anyhow!(
+-					"AssumeRoleWithWebIdentity: {}",
+-					aws_sdk_sts::error::DisplayErrorContext(&e)
+-				)
++			.map_err(|e| StsError {
++				code: aws_sdk_sts::error::ProvideErrorMetadata::code(&e).map(String::from),
++				message: aws_sdk_sts::error::DisplayErrorContext(&e).to_string(),
+ 			})?;
  			let creds = output.credentials().ok_or(anyhow::anyhow!(
  				"AssumeRoleWithWebIdentity returned no credentials"
-@@ -1125,10 +1132,68 @@ async fn load_web_identity_credentials(
+@@ -1129,10 +1136,68 @@ async fn load_web_identity_credentials(
  		.await
  }
  
@@ -344,7 +345,7 @@ index 178baba70b..b565620e80 100644
  	Substrate {
  		minter: ActorJwtMinter,
  		audiences: Vec<String>,
-@@ -1138,16 +1203,14 @@ enum WebIdentitySource {
+@@ -1142,16 +1207,14 @@ enum WebIdentitySource {
  fn web_identity_source(
  	web_identity: &AwsWebIdentity,
  	req: &http::Request,
@@ -367,7 +368,7 @@ index 178baba70b..b565620e80 100644
  		AwsWebIdentityToken::Substrate { audiences } => req
  			.extensions()
  			.get::<ActorJwtMinter>()
-@@ -1156,9 +1219,12 @@ fn web_identity_source(
+@@ -1160,9 +1223,12 @@ fn web_identity_source(
  				minter,
  				audiences: audiences.clone(),
  			})
@@ -383,7 +384,7 @@ index 178baba70b..b565620e80 100644
  	}
  }
  
-@@ -1173,38 +1239,52 @@ struct WebIdentityToken {
+@@ -1177,38 +1243,52 @@ struct WebIdentityToken {
  }
  
  impl WebIdentitySource {
@@ -456,7 +457,7 @@ index 178baba70b..b565620e80 100644
  				let identity = minter.identity();
  				Ok(WebIdentityToken {
  					claims: crate::http::jwt::Claims {
-@@ -1243,6 +1323,13 @@ fn resolve_web_identity_session_name(
+@@ -1247,6 +1327,13 @@ fn resolve_web_identity_session_name(
  	name.resolve_with(&exec)
  }
  
@@ -470,7 +471,7 @@ index 178baba70b..b565620e80 100644
  /// `name` as AWS allows a session name: at most 64 characters from
  /// `[\w+=,.@-]`, with any other character replaced by `.`.
  fn session_name_from(name: &str) -> String {
-@@ -1373,6 +1460,10 @@ mod web_identity_tests {
+@@ -1377,6 +1464,10 @@ mod web_identity_tests {
  				Some(vec!["a", "b"]),
  			),
  			(serde_json::json!({"request": {}}), None),
@@ -481,7 +482,7 @@ index 178baba70b..b565620e80 100644
  		] {
  			let auth: AwsAuth = serde_json::from_value(serde_json::json!({
  				"region": "us-west-2",
-@@ -1386,7 +1477,7 @@ mod web_identity_tests {
+@@ -1390,7 +1481,7 @@ mod web_identity_tests {
  			assert!(web_identity.session_name.is_none());
  			let audiences = match web_identity.token {
  				AwsWebIdentityToken::Substrate { audiences } => Some(audiences),
@@ -490,7 +491,7 @@ index 178baba70b..b565620e80 100644
  			};
  			assert_eq!(
  				audiences,
-@@ -1397,21 +1488,22 @@ mod web_identity_tests {
+@@ -1401,21 +1492,22 @@ mod web_identity_tests {
  	}
  
  	#[test]
@@ -520,7 +521,7 @@ index 178baba70b..b565620e80 100644
  			assert_eq!(got, want, "{duration}");
  		}
  	}
-@@ -1423,44 +1515,157 @@ mod web_identity_tests {
+@@ -1427,44 +1519,157 @@ mod web_identity_tests {
  		}
  	}
  
@@ -703,10 +704,10 @@ index 178baba70b..b565620e80 100644
  
  	#[test]
 diff --git a/crates/agentgateway/src/http/auth/mod.rs b/crates/agentgateway/src/http/auth/mod.rs
-index 7a3c992210..0b0ecb9b3a 100644
+index 01c7c99ba5..32913d51a2 100644
 --- a/crates/agentgateway/src/http/auth/mod.rs
 +++ b/crates/agentgateway/src/http/auth/mod.rs
-@@ -432,9 +432,7 @@ pub async fn apply_late_backend_auth(
+@@ -476,9 +476,7 @@ pub async fn apply_late_backend_auth(
  		return Ok(());
  	};
  
@@ -718,10 +719,10 @@ index 7a3c992210..0b0ecb9b3a 100644
  
  #[apply(schema!)]
 diff --git a/schema/admin.json b/schema/admin.json
-index 4299e2d16b..6d5c7dc996 100644
+index 3f5e8e3584..3c26e8f962 100644
 --- a/schema/admin.json
 +++ b/schema/admin.json
-@@ -2165,6 +2165,33 @@
+@@ -2257,6 +2257,33 @@
              "region"
            ]
          },
@@ -755,7 +756,7 @@ index 4299e2d16b..6d5c7dc996 100644
          {
            "description": "Use implicit AWS authentication (environment variables, IAM roles, etc.)",
            "type": "object",
-@@ -2199,15 +2226,19 @@
+@@ -2291,15 +2318,19 @@
          }
        ]
      },
@@ -778,7 +779,7 @@ index 4299e2d16b..6d5c7dc996 100644
            "anyOf": [
              {
                "$ref": "#/$defs/AwsSessionName"
-@@ -2217,15 +2248,8 @@
+@@ -2309,15 +2340,8 @@
              }
            ]
          },
@@ -796,7 +797,7 @@ index 4299e2d16b..6d5c7dc996 100644
            "type": [
              "string",
              "null"
-@@ -2234,7 +2258,71 @@
+@@ -2326,7 +2350,71 @@
        },
        "additionalProperties": false,
        "required": [
@@ -869,7 +870,7 @@ index 4299e2d16b..6d5c7dc996 100644
        ]
      },
      "AwsSessionName": {
-@@ -2259,6 +2347,44 @@
+@@ -2351,6 +2439,44 @@
          }
        ]
      },
@@ -915,10 +916,10 @@ index 4299e2d16b..6d5c7dc996 100644
        "description": "An AWS STS session tag passed to AssumeRole for cost attribution.\nExactly one of `value` and `expression` must be set.",
        "type": "object",
 diff --git a/schema/config.json b/schema/config.json
-index 88ab62f6ae..31f2c08771 100644
+index a39af760f8..54c240f967 100644
 --- a/schema/config.json
 +++ b/schema/config.json
-@@ -4062,6 +4062,33 @@
+@@ -4171,6 +4171,33 @@
              "secretAccessKey"
            ]
          },
@@ -952,7 +953,7 @@ index 88ab62f6ae..31f2c08771 100644
          {
            "description": "Use implicit AWS authentication (environment variables, IAM roles, etc.)",
            "type": "object",
-@@ -4096,15 +4123,19 @@
+@@ -4205,15 +4232,19 @@
          }
        ]
      },
@@ -975,7 +976,7 @@ index 88ab62f6ae..31f2c08771 100644
            "anyOf": [
              {
                "$ref": "#/$defs/AwsSessionName"
-@@ -4114,15 +4145,8 @@
+@@ -4223,15 +4254,8 @@
              }
            ]
          },
@@ -993,7 +994,7 @@ index 88ab62f6ae..31f2c08771 100644
            "type": [
              "string",
              "null"
-@@ -4131,7 +4155,65 @@
+@@ -4240,7 +4264,65 @@
        },
        "additionalProperties": false,
        "required": [
@@ -1060,7 +1061,7 @@ index 88ab62f6ae..31f2c08771 100644
        ]
      },
      "AwsSessionName": {
-@@ -4156,6 +4238,44 @@
+@@ -4265,6 +4347,44 @@
          }
        ]
      },
@@ -1106,10 +1107,10 @@ index 88ab62f6ae..31f2c08771 100644
        "description": "An AWS STS session tag passed to AssumeRole for cost attribution.\nExactly one of `value` and `expression` must be set.",
        "type": "object",
 diff --git a/schema/config.md b/schema/config.md
-index 0830cccf3c..2b065a9537 100644
+index 57719a1530..7a9f9cd8ee 100644
 --- a/schema/config.md
 +++ b/schema/config.md
-@@ -7621,6 +7621,26 @@ These types are used by many fields. Fields of these types link here instead of
+@@ -8023,6 +8023,26 @@ These types are used by many fields. Fields of these types link here instead of
  |`<BackendAuth>.aws.region`|string||
  |`<BackendAuth>.aws.sessionToken`|string||
  |`<BackendAuth>.aws.serviceName`|string|AWS SigV4 signing service name (for example, "bedrock", "bedrock-agentcore", or "execute-api").|
@@ -1120,7 +1121,7 @@ index 0830cccf3c..2b065a9537 100644
 +|`<BackendAuth>.aws.webIdentity.token.request.source`|object|Where the token is read from in the incoming request. Defaults to the<br>Authorization Bearer header. A JWT authentication policy on the route<br>removes the token from its location unless it sets `preserveToken`.<br>Exactly one of header, queryParameter, cookie, or expression may be set.|
 +|`<BackendAuth>.aws.webIdentity.token.request.source.header`|object|Read the credential from an HTTP header.|
 +|`<BackendAuth>.aws.webIdentity.token.request.source.header.name`|string|Header name containing the credential.|
-+|`<BackendAuth>.aws.webIdentity.token.request.source.header.prefix`|string|Prefix to remove from the header value before validation, such as `Bearer ` or `Basic `.|
++|`<BackendAuth>.aws.webIdentity.token.request.source.header.prefix`|string|Text before the credential in the header value, such as `Bearer ` or `Basic `.|
 +|`<BackendAuth>.aws.webIdentity.token.request.source.queryParameter`|object|Read the credential from a URL query parameter.|
 +|`<BackendAuth>.aws.webIdentity.token.request.source.queryParameter.name`|string|Query parameter name containing the credential.|
 +|`<BackendAuth>.aws.webIdentity.token.request.source.cookie`|object|Read the credential from a request cookie.|

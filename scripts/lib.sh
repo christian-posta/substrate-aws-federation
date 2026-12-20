@@ -20,7 +20,7 @@ REGISTRY_NAME="kind-registry"
 REGISTRY_PORT="5001"
 
 # Upstream commit the gateway federation patches (patches/*.patch) apply to.
-AGW_BASE="${AGW_BASE:-722c4f1bcab2b4d577b3f0ffd15a9b677ed063cc}"
+AGW_BASE="${AGW_BASE:-a0979709c08b4ff96189133945c02fb0b03e8c35}"
 # AgentGateway for the egress gateway and the router. Substrate v1.0.1 ships
 # v1.7.0; scripts/70-agentgateway.sh sets this one instead.
 AGW_IMAGE="${AGW_IMAGE:-cr.agentgateway.dev/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695}"

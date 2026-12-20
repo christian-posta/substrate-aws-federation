@@ -1,7 +1,7 @@
-From 0a785c00566d2e109b7bc74626bdc71deff28514 Mon Sep 17 00:00:00 2001
+From 0eec1468c9a2757cfb56de27edacf34a5efee968 Mon Sep 17 00:00:00 2001
 From: Christian Posta <christian.posta@gmail.com>
 Date: Mon, 7 Dec 2026 17:13:32 -0700
-Subject: [PATCH] aws: sign with a Substrate actor's web identity; keep
+Subject: [PATCH 1/5] aws: sign with a Substrate actor's web identity; keep
  declared S3 payload hashes
 
 backendAuth.aws gains substrateWebIdentity. The route's substrateEgress
@@ -21,16 +21,16 @@ Signed-off-by: Christian Posta <christian.posta@gmail.com>
  Cargo.lock                                    |   4 +
  Cargo.toml                                    |   1 +
  crates/agentgateway/Cargo.toml                |   1 +
- crates/agentgateway/src/http/auth/aws.rs      | 299 ++++++++++++++++--
- .../agentgateway/src/http/substrate/egress.rs | 199 +++++++-----
+ crates/agentgateway/src/http/auth/aws.rs      | 303 ++++++++++++++++--
+ .../agentgateway/src/http/substrate/egress.rs | 199 ++++++++----
  crates/agentgateway/src/http/substrate/mod.rs |   4 +-
- 6 files changed, 415 insertions(+), 93 deletions(-)
+ 6 files changed, 419 insertions(+), 93 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index b2affaca69..cc79634b58 100644
+index b37f156a36..539a7a0462 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -269,6 +269,7 @@ dependencies = [
+@@ -270,6 +270,7 @@ dependencies = [
   "aws-config",
   "aws-credential-types",
   "aws-lc-rs",
@@ -38,7 +38,7 @@ index b2affaca69..cc79634b58 100644
   "aws-sigv4",
   "aws-smithy-runtime-api",
   "aws-smithy-types",
-@@ -1137,6 +1138,7 @@ dependencies = [
+@@ -1135,6 +1136,7 @@ dependencies = [
   "base64-simd",
   "bytes",
   "bytes-utils",
@@ -46,7 +46,7 @@ index b2affaca69..cc79634b58 100644
   "http",
   "http-body",
   "http-body-util",
-@@ -1145,6 +1147,8 @@ dependencies = [
+@@ -1144,6 +1146,8 @@ dependencies = [
   "ryu",
   "serde",
   "time",
@@ -56,10 +56,10 @@ index b2affaca69..cc79634b58 100644
  
  [[package]]
 diff --git a/Cargo.toml b/Cargo.toml
-index 9c0b3ace1f..bee51489f9 100644
+index f18ca09973..49a9da6521 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -75,6 +75,7 @@ async-stream = "0.3"
+@@ -73,6 +73,7 @@ async-stream = "0.3"
  async-trait = "0.1"
  aws-config = { version = "1.13.2", default-features = false, features = ["default-https-client", "rt-tokio", "sso"] }
  aws-credential-types = "1.3"
@@ -68,7 +68,7 @@ index 9c0b3ace1f..bee51489f9 100644
  aws-types = "1.7"
  aws-smithy-eventstream = "0.61"
 diff --git a/crates/agentgateway/Cargo.toml b/crates/agentgateway/Cargo.toml
-index 5f1fb81f44..cbaa14b54f 100644
+index cbd1db0d5e..9ae9d070ff 100644
 --- a/crates/agentgateway/Cargo.toml
 +++ b/crates/agentgateway/Cargo.toml
 @@ -46,6 +46,7 @@ async-trait.workspace = true
@@ -80,7 +80,7 @@ index 5f1fb81f44..cbaa14b54f 100644
  aws-smithy-runtime-api.workspace = true
  aws-smithy-types = { workspace = true, features = ["http-body-1-x"] }
 diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
-index cbc939a8b7..d7b8d285d6 100644
+index cbc939a8b7..50e38b001f 100644
 --- a/crates/agentgateway/src/http/auth/aws.rs
 +++ b/crates/agentgateway/src/http/auth/aws.rs
 @@ -17,6 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
@@ -314,7 +314,7 @@ index cbc939a8b7..d7b8d285d6 100644
  		tags,
  	};
  
-@@ -903,6 +985,109 @@ async fn load_assumed_credentials(
+@@ -903,6 +985,113 @@ async fn load_assumed_credentials(
  		.await
  }
  
@@ -354,19 +354,23 @@ index cbc939a8b7..d7b8d285d6 100644
 +					.region(Region::new(region.to_owned()))
 +					.build(),
 +			);
-+			let output = sts
-+				.assume_role_with_web_identity()
-+				.role_arn(&web_identity.role_arn)
-+				.role_session_name(&session_name)
-+				.web_identity_token(jwt)
-+				.send()
-+				.await
-+				.map_err(|e| {
-+					anyhow::anyhow!(
-+						"AssumeRoleWithWebIdentity: {}",
-+						aws_sdk_sts::error::DisplayErrorContext(&e)
-+					)
-+				})?;
++			// Boxed so the SDK's deeply nested future type doesn't overflow the
++			// compiler's recursion limit inside the proxy's request future.
++			let output = futures_util::FutureExt::boxed(
++				sts
++					.assume_role_with_web_identity()
++					.role_arn(&web_identity.role_arn)
++					.role_session_name(&session_name)
++					.web_identity_token(jwt)
++					.send(),
++			)
++			.await
++			.map_err(|e| {
++				anyhow::anyhow!(
++					"AssumeRoleWithWebIdentity: {}",
++					aws_sdk_sts::error::DisplayErrorContext(&e)
++				)
++			})?;
 +			let creds = output.credentials().ok_or(anyhow::anyhow!(
 +				"AssumeRoleWithWebIdentity returned no credentials"
 +			))?;
@@ -424,7 +428,7 @@ index cbc939a8b7..d7b8d285d6 100644
  async fn resolve_sts_region(
  	client: &client::Client,
  	_assume_role: &AwsAssumeRole,
-@@ -929,6 +1114,74 @@ fn credentials_valid(creds: &Credentials) -> bool {
+@@ -929,6 +1118,74 @@ fn credentials_valid(creds: &Credentials) -> bool {
  	}
  }
  
@@ -499,7 +503,7 @@ index cbc939a8b7..d7b8d285d6 100644
  #[cfg(test)]
  mod credential_error_tests {
  	use super::*;
-@@ -977,6 +1230,7 @@ mod cache_key_tests {
+@@ -977,6 +1234,7 @@ mod cache_key_tests {
  				.as_ref()
  				.and_then(|name| name.static_name().map(String::from)),
  			external_id: assume_role.external_id.clone(),
@@ -507,7 +511,7 @@ index cbc939a8b7..d7b8d285d6 100644
  			tags: assume_role.tags.static_tags(),
  		}
  	}
-@@ -1050,6 +1304,7 @@ mod cache_key_tests {
+@@ -1050,6 +1308,7 @@ mod cache_key_tests {
  			resolved_sts_region: "us-east-1".to_string(),
  			session_name: Some("team-a-invoicer".to_string()),
  			external_id: None,
@@ -515,7 +519,7 @@ index cbc939a8b7..d7b8d285d6 100644
  			tags: tags(&[]).static_tags(),
  		};
  		let resolved_key = AssumeRoleCacheKey {
-@@ -1084,6 +1339,7 @@ mod cache_key_tests {
+@@ -1084,6 +1343,7 @@ mod cache_key_tests {
  			resolved_sts_region: "us-east-1".to_string(),
  			session_name: None,
  			external_id: None,
@@ -523,7 +527,7 @@ index cbc939a8b7..d7b8d285d6 100644
  			tags: tags(&[("Team", "acme")]).static_tags(),
  		};
  		let resolved_key = AssumeRoleCacheKey {
-@@ -1436,6 +1692,7 @@ mod assume_role_cache_tests {
+@@ -1436,6 +1696,7 @@ mod assume_role_cache_tests {
  			resolved_sts_region: "us-east-1".to_string(),
  			session_name: None,
  			external_id: None,
@@ -532,23 +536,23 @@ index cbc939a8b7..d7b8d285d6 100644
  				.iter()
  				.map(|(k, v)| (k.to_string(), v.to_string()))
 diff --git a/crates/agentgateway/src/http/substrate/egress.rs b/crates/agentgateway/src/http/substrate/egress.rs
-index ae8d6cecbd..28b18c9be2 100644
+index c12f72d3a8..40443d1a5e 100644
 --- a/crates/agentgateway/src/http/substrate/egress.rs
 +++ b/crates/agentgateway/src/http/substrate/egress.rs
-@@ -196,6 +196,12 @@ impl RequestPolicyTrait for SubstrateEgress {
- 			.unwrap_or(hostname);
- 		let target = Target::from((hostname, destination.port));
- 		req.extensions_mut().insert(DynamicBackendOverride(target));
+@@ -179,6 +179,12 @@ impl RequestPolicyTrait for SubstrateEgress {
+ 					.as_ref()
+ 					.and_then(|rule| rule.effects.as_ref())
+ 			});
 +		req.extensions_mut().insert(ActorJwtMinter {
 +			target: self.target.clone(),
 +			cache: self.header_credential_cache.clone(),
 +			client: client.clone(),
 +			identity: identity.clone(),
 +		});
- 		let binding = if let Some(source) = source {
- 			let certificate = self.client_certificate(client, &identity, source).await?;
- 			let thumbprint = certificate.leaf_sha256();
-@@ -297,77 +303,15 @@ impl SubstrateEgress {
+ 		let binding = if served_by_gateway(req) {
+ 			// The gateway answers this request itself. It opens no connection to the authorized
+ 			// authority, so there is no dial target to record and no certificate to present.
+@@ -331,77 +337,15 @@ impl SubstrateEgress {
  		source: &protos::ateapi::ActorJwtSource,
  		binding: Option<[u8; 32]>,
  	) -> Result<Vec<u8>, ProxyError> {
@@ -635,7 +639,7 @@ index ae8d6cecbd..28b18c9be2 100644
  	}
  
  	async fn token_exchange(
-@@ -664,6 +608,119 @@ impl SubstrateEgress {
+@@ -698,6 +642,119 @@ impl SubstrateEgress {
  	}
  }
  

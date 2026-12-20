@@ -1,7 +1,7 @@
-From 86f0475d721a925d5343da77bb53e8e3f903c964 Mon Sep 17 00:00:00 2001
+From 7e08c3cd14e82c7341b87f7e2c6ea8ff5059a370 Mon Sep 17 00:00:00 2001
 From: Christian Posta <christian.posta@gmail.com>
 Date: Wed, 9 Dec 2026 18:10:18 -0700
-Subject: [PATCH] aws: let substrateWebIdentity configure the session name
+Subject: [PATCH 2/5] aws: let substrateWebIdentity configure the session name
 
 substrateWebIdentity takes a sessionName like assumeRole: a static string,
 or a CEL expression evaluated against each request. In the expression, jwt
@@ -16,7 +16,7 @@ Signed-off-by: Christian Posta <christian.posta@gmail.com>
  1 file changed, 167 insertions(+), 24 deletions(-)
 
 diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
-index d7b8d285d6..95f49a6584 100644
+index 50e38b001f..4de07ca9b4 100644
 --- a/crates/agentgateway/src/http/auth/aws.rs
 +++ b/crates/agentgateway/src/http/auth/aws.rs
 @@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
@@ -150,7 +150,7 @@ index d7b8d285d6..95f49a6584 100644
  	let key = AssumeRoleCacheKey {
  		role_arn: web_identity.role_arn.clone(),
  		resolved_sts_region: region.to_owned(),
-@@ -1048,6 +1077,59 @@ async fn load_web_identity_credentials(
+@@ -1052,6 +1081,59 @@ async fn load_web_identity_credentials(
  		.await
  }
  
@@ -210,7 +210,7 @@ index d7b8d285d6..95f49a6584 100644
  /// The role session name for an actor, `<atespace>.<name>`, as AWS allows it:
  /// at most 64 characters from `[\w+=,.@-]`.
  fn web_identity_session_name(atespace: &str, actor_name: &str) -> String {
-@@ -1179,6 +1261,67 @@ mod web_identity_tests {
+@@ -1183,6 +1265,67 @@ mod web_identity_tests {
  			panic!("parsed as another variant: {auth:?}");
  		};
  		assert_eq!(substrate_web_identity.audiences, vec!["sts.amazonaws.com"]);

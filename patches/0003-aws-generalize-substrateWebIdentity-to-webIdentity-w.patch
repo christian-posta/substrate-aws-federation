@@ -1,8 +1,8 @@
-From 74acc2a214490267cfe5e65b30f7d49ffa7952cc Mon Sep 17 00:00:00 2001
+From 4dc19af2a38bbd6446ca3a1fa5edbfae916dcebb Mon Sep 17 00:00:00 2001
 From: Christian Posta <christian.posta@gmail.com>
 Date: Thu, 10 Dec 2026 13:40:27 -0700
-Subject: [PATCH] aws: generalize substrateWebIdentity to webIdentity with a
- token source
+Subject: [PATCH 3/5] aws: generalize substrateWebIdentity to webIdentity with
+ a token source
 
 webIdentity exchanges a JWT at STS AssumeRoleWithWebIdentity. token picks
 where the JWT comes from: request uses the caller's JWT validated by the
@@ -20,7 +20,7 @@ Signed-off-by: Christian Posta <christian.posta@gmail.com>
  2 files changed, 323 insertions(+), 174 deletions(-)
 
 diff --git a/crates/agentgateway/src/http/auth/aws.rs b/crates/agentgateway/src/http/auth/aws.rs
-index 95f49a6584..990bc2e596 100644
+index 4de07ca9b4..ee82061b62 100644
 --- a/crates/agentgateway/src/http/auth/aws.rs
 +++ b/crates/agentgateway/src/http/auth/aws.rs
 @@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
@@ -340,16 +340,16 @@ index 95f49a6584..990bc2e596 100644
  			let config = Box::pin(sdk_config(client)).await;
  			let sts = aws_sdk_sts::Client::from_conf(
  				aws_sdk_sts::config::Builder::from(config)
-@@ -1054,7 +1061,7 @@ async fn load_web_identity_credentials(
- 				.assume_role_with_web_identity()
- 				.role_arn(&web_identity.role_arn)
- 				.role_session_name(&session_name)
--				.web_identity_token(jwt)
-+				.web_identity_token(jwt.expose_secret())
- 				.send()
- 				.await
- 				.map_err(|e| {
-@@ -1071,69 +1078,134 @@ async fn load_web_identity_credentials(
+@@ -1057,7 +1064,7 @@ async fn load_web_identity_credentials(
+ 					.assume_role_with_web_identity()
+ 					.role_arn(&web_identity.role_arn)
+ 					.role_session_name(&session_name)
+-					.web_identity_token(jwt)
++					.web_identity_token(jwt.expose_secret())
+ 					.send(),
+ 			)
+ 			.await
+@@ -1075,69 +1082,134 @@ async fn load_web_identity_credentials(
  				creds.secret_access_key(),
  				Some(creds.session_token().to_owned()),
  				SystemTime::try_from(*creds.expiration()).ok(),
@@ -530,7 +530,7 @@ index 95f49a6584..990bc2e596 100644
  		.chars()
  		.map(|c| {
  			if c.is_ascii_alphanumeric() || "_+=,.@-".contains(c) {
-@@ -1236,60 +1308,125 @@ mod web_identity_tests {
+@@ -1240,60 +1312,125 @@ mod web_identity_tests {
  	}
  
  	#[test]
@@ -696,7 +696,7 @@ index 95f49a6584..990bc2e596 100644
  		for (session_name, want) in [
  			(serde_json::Value::Null, Some("aws-fed.s3-signed-1")),
  			(serde_json::json!("fixed-name"), Some("fixed-name")),
-@@ -1308,18 +1445,13 @@ mod web_identity_tests {
+@@ -1312,18 +1449,13 @@ mod web_identity_tests {
  			// STS rejects '/', so the request fails instead of signing.
  			(serde_json::json!({"expression": "jwt.sub"}), None),
  		] {
@@ -719,7 +719,7 @@ index 95f49a6584..990bc2e596 100644
  		}
  	}
 diff --git a/crates/agentgateway/src/http/auth/tests.rs b/crates/agentgateway/src/http/auth/tests.rs
-index 997eabfb39..77d03cc2da 100644
+index 9739818c47..dafedd494f 100644
 --- a/crates/agentgateway/src/http/auth/tests.rs
 +++ b/crates/agentgateway/src/http/auth/tests.rs
 @@ -249,6 +249,23 @@ fn test_aws_auth_cel_expressions_include_tags_and_session_name() {
