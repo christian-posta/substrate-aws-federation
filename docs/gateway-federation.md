@@ -506,6 +506,8 @@ It passed again on 2026-12-10 with image `awsfed-74acc2a214`, which configures t
 - `DURATION=15m` wrote `duration: 15m`, and requests succeeded. `DURATION=899s` was refused at validation, again with the generic `untagged enum BackendAuthCompat` error.
 - With the route's `roleArn` changed to a role that doesn't exist, STS refused the exchange with `AccessDenied`. `s3-signed-1`'s list got a 403, and the gateway's request log showed `route=default/aws-s3-signing http.status=403 ate.actor.name=s3-signed-1 error="STS denied the actor: …"`.
 
+On 2026-12-21 it passed on `awsfed-4f8a711afb`, the patch rebased onto upstream `main` at `a0979709c0`, with the same results in steps 2 to 6. CloudTrail showed one exchange per actor, `session=aws-fed.s3-signed-1` at 18:26:15Z and `session=aws-fed.s3-signed-2` at 18:26:26Z.
+
 ## What doesn't work, and what's untested
 
 - **Presigned URLs.** A presigned URL is for handing to someone who has no credentials, so the secret has to be in the client. S3 browser POST policies have the same problem.

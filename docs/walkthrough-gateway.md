@@ -21,8 +21,8 @@ scripts/73-build-agentgateway.sh | tee .state/agw-image.txt
 ```
 
 ```
-==> Building localhost:5001/agentgateway:awsfed-a7c059869f from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
-localhost:5001/agentgateway:awsfed-a7c059869f@sha256:859edbe7547d4b1d23e73ab26f04b8255ec795044165176bfe1eb01a3513749c
+==> Building localhost:5001/agentgateway:awsfed-4f8a711afb from /Users/ceposta/rust/agentgateway-awsfed (quick-release profile; the first build takes a while)
+localhost:5001/agentgateway:awsfed-4f8a711afb@sha256:e22db0d810538662b8d7dbc75ba55f94f6041d7939f1cdc36eb9daa1a78e8717
 ```
 
 Look for: the image on the last line. The script builds from an AgentGateway checkout (`AGW_SRC`, default `~/rust/agentgateway-awsfed`) with `patches/` applied on `AGW_BASE`, and refuses one without them; its header says how to make one. The patch:
@@ -49,7 +49,7 @@ scripts/72-gateway-config.sh web-identity
 ```
 
 ```
-==> Validating with localhost:5001/agentgateway:awsfed-a7c059869f@sha256:859edbe7547d4b1d23e73ab26f04b8255ec795044165176bfe1eb01a3513749c
+==> Validating with localhost:5001/agentgateway:awsfed-4f8a711afb@sha256:e22db0d810538662b8d7dbc75ba55f94f6041d7939f1cdc36eb9daa1a78e8717
 Configuration is valid!
 
 ==> Applying atenet-egress-agentgateway-config (web-identity)
@@ -319,10 +319,11 @@ This step is optional, and runs after step 3. It asks what released AgentGateway
 **[laptop]**
 
 ```bash
+scripts/72-gateway-config.sh off
 scripts/70-agentgateway.sh
 ```
 
-Look for: `agentgateway:v1.8.1` on `atenet-egress` and `atenet-router`, or "already runs". The script waits until the old pods are gone, which can take a few minutes on kind. Substrate v1.0.1 ships v1.7.0; running `kubectl ate install` again puts that back. Broker federation works the same on v1.8.1.
+Look for: `configmap … replaced` with the shipped configuration, then `agentgateway:v1.8.1` on `atenet-egress` and `atenet-router`, or "already runs". Stock AgentGateway rejects step 2's `webIdentity` route, so the first command removes it; otherwise the stock pod can't start and the rollout times out. The script waits until the old pods are gone, which can take a few minutes on kind. Substrate v1.0.1 ships v1.7.0; running `kubectl ate install` again puts that back. Broker federation works the same on v1.8.1.
 
 ### 6.2 A test role for the gateway
 

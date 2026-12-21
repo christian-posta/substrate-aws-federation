@@ -886,8 +886,9 @@ fi
 # ================================================================================================ Gateway step 6
 if gateway 6; then
 	step 6 "Optional, after step 3: what released AgentGateway can do without the patch. Stock v1.8.1 has no web identity, so this step gives it one hour of credentials for a test role, and it signs every actor's requests with that one shared session: AWS can't tell the actors apart. It shows whether stock AgentGateway's signing works with the SDK's payload hashes. It uses step 3's s3-signed-1, and the last command puts gateway federation back."
-	run "Stock AgentGateway in the egress gateway" "scripts/70-agentgateway.sh" \
-		"agentgateway:v1.8.1 on atenet-egress and atenet-router (Substrate v1.0.1 ships v1.7.0; reinstalling puts that back)"
+	run "Stock AgentGateway in the egress gateway" "scripts/72-gateway-config.sh off
+scripts/70-agentgateway.sh" \
+		"the shipped configuration first (stock AgentGateway rejects step 2's webIdentity route), then agentgateway:v1.8.1 on atenet-egress and atenet-router (Substrate v1.0.1 ships v1.7.0; reinstalling puts that back)"
 	run "A test role for the gateway" "scripts/71-shared-session-role.sh" \
 		"Successfully created/updated stack, then the role's ARN. It reaches only gateway-signed/ in the bucket." "≈1 min"
 	run "Give the gateway one hour of the role's credentials" "scripts/72-gateway-config.sh shared-session" \
