@@ -468,7 +468,7 @@ Gateway federation doesn't work on stock AgentGateway, v1.8.1 or `main`. It need
 | Sign boto3's default uploads (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) | no: `SignatureDoesNotMatch` (6.5) | yes: change 2 |
 | Bodies over 2 MiB, multipart uploads | no: refused by the 2 MiB buffer (6.7) | yes: streamed (3.6) |
 
-The branch is checked out in a separate worktree, `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it (gateway walkthrough 2.1). Upstream, change 1 would be a new feature and change 2 a fix to existing AWS signing; phase 4 of [the plan](gateway-federation-plan.md) proposes them.
+The branch is checked out in a separate worktree, `~/rust/agentgateway-awsfed`, and `scripts/73-build-agentgateway.sh` builds it (gateway walkthrough 2.1). Upstream, change 1 would be a new feature and change 2 a fix to existing AWS signing; phase 4 of [the plan](gateway-federation-plan.md) proposes them, and [agentgateway-prs.md](agentgateway-prs.md) splits the patch into PRs.
 
 **Change 1: `webIdentity`, per-actor credentials.** Stock `backendAuth: aws` signs with the gateway's own AWS credentials, from explicit keys or the default provider chain, optionally followed by `AssumeRole`. It has no `AssumeRoleWithWebIdentity`, and the signer can't tell which actor a request belongs to. The patch:
 

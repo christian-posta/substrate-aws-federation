@@ -57,7 +57,7 @@ Replace the hand-edited ConfigMap route with something supported, following #974
 - Try an actor outside the trust policy (step 5.4) and map the failed exchange to an error the actor can understand.
 - Build the gateway's STS client without the default provider chain, so it doesn't probe IMDS.
 - Make the per-request minter lighter than a clone of `substrateEgress`'s client, or move AWS signing into `substrateEgress` as an effect (phase 3).
-- Propose the AgentGateway changes upstream.
+- Propose the AgentGateway changes upstream. [agentgateway-prs.md](agentgateway-prs.md) splits the patch into PRs.
 - Write a comparison of broker federation, gateway federation, and OpenShell for an external audience.
 
 ### Dropped

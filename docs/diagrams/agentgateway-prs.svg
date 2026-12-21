@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1010 420" width="1010" height="420" role="img" aria-label="Arrows point from a PR to what it needs. The proposed AgentGateway PRs and how they depend on each other. PR 1, sign the client's declared payload hash, is a general fix to existing AWS signing and depends on nothing. PR 2, webIdentity with token.request, is a general new feature and depends on nothing; it includes the ExpiringCache refresh window. PR 2b adds webIdentity to the xDS proto and the Kubernetes controller and requires PR 2. PR 3, token.substrate, is specific to Substrate and requires PR 2. PR 1 is not required by PR 2 or PR 3, but S3 uploads with current SDK defaults fail without it.">
+<style>
+text{white-space:pre;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#1f2328}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.mu{fill:#59636e}.b{font-weight:600}.t{font-size:16px;font-weight:600}.k{font-size:12px;font-weight:600;letter-spacing:.04em}
+.bg{fill:#ffffff}
+.gen{fill:#0969da;fill-opacity:.06;stroke:#0969da;stroke-opacity:.6}
+.sub{fill:#8250df;fill-opacity:.07;stroke:#8250df;stroke-opacity:.6}
+.genk{fill:#0969da}.subk{fill:#8250df}
+.ln{stroke:#1f2328;stroke-width:1.5;fill:none}.soft{stroke:#59636e;stroke-width:1.5;fill:none;stroke-dasharray:6 5}
+.ah{fill:#1f2328}.ahs{fill:#59636e}
+@media (prefers-color-scheme:dark){
+text{fill:#e6edf3}.mu{fill:#9198a1}.bg{fill:#0d1117}
+.gen{fill:#4493f8;stroke:#4493f8}.sub{fill:#ab7df8;stroke:#ab7df8}
+.genk{fill:#4493f8}.subk{fill:#ab7df8}
+.ln{stroke:#e6edf3}.ah{fill:#e6edf3}.soft{stroke:#9198a1}.ahs{fill:#9198a1}}
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M0,0L10,5L0,10z" class="ah"/></marker>
+<marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M0,0L10,5L0,10z" class="ahs"/></marker>
+</defs>
+<rect class="bg" width="1010" height="420"/>
+<text x="20" y="30" class="t">The AgentGateway PRs, general and Substrate-specific</text>
+
+<!-- PR 2 -->
+<rect class="gen" x="20" y="60" width="300" height="150" rx="8"/>
+<text x="36" y="84" class="k genk">GENERAL FEATURE</text>
+<text x="36" y="108" class="b">PR 2: webIdentity, token.request</text>
+<text x="36" y="130" class="mu">AssumeRoleWithWebIdentity with a JWT</text>
+<text x="36" y="148" class="mu">from the request. Includes the</text>
+<text x="36" y="166" class="mu">ExpiringCache refresh window and</text>
+<text x="36" y="184" class="mu">the aws-sdk-sts dependency.</text>
+
+<!-- PR 2b -->
+<rect class="gen" x="20" y="280" width="300" height="110" rx="8"/>
+<text x="36" y="304" class="k genk">GENERAL FEATURE</text>
+<text x="36" y="328" class="b">PR 2b: xDS and controller</text>
+<text x="36" y="350" class="mu">resource.proto, agent_xds.rs, the CRD</text>
+<text x="36" y="368" class="mu">type, and its translation.</text>
+
+<!-- PR 3 -->
+<rect class="sub" x="390" y="60" width="300" height="150" rx="8"/>
+<text x="406" y="84" class="k subk">SUBSTRATE-SPECIFIC</text>
+<text x="406" y="108" class="b">PR 3: token.substrate</text>
+<text x="406" y="130" class="mu">substrateEgress puts an actor JWT</text>
+<text x="406" y="148" class="mu">minter on the request; the signer</text>
+<text x="406" y="166" class="mu">exchanges that actor's JWT. Session</text>
+<text x="406" y="184" class="mu" xml:space="preserve">&lt;atespace&gt;.&lt;actor&gt;.</text>
+
+<!-- PR 1 -->
+<rect class="gen" x="390" y="280" width="300" height="110" rx="8"/>
+<text x="406" y="304" class="k genk">GENERAL FIX</text>
+<text x="406" y="328" class="b">PR 1: sign the declared payload hash</text>
+<text x="406" y="350" class="mu">Any backendAuth.aws route: today's S3</text>
+<text x="406" y="368" class="mu">SDK uploads and large bodies work.</text>
+
+<!-- requires -->
+<path class="ln" d="M390,135 L322,135" marker-end="url(#a)"/>
+<text x="328" y="126" class="mu">requires</text>
+<path class="ln" d="M170,278 L170,212" marker-end="url(#a)"/>
+<text x="180" y="250" class="mu">requires</text>
+
+<!-- helps -->
+<path class="soft" d="M540,210 L540,278" marker-end="url(#s)"/>
+<path class="soft" d="M320,206 L388,298" marker-end="url(#s)"/>
+
+<!-- legend -->
+<path class="ln" d="M730,135 L770,135" marker-end="url(#a)"/>
+<text x="780" y="139">requires (points to what it needs)</text>
+<path class="soft" d="M730,170 L770,170" marker-end="url(#s)"/>
+<text x="780" y="174">doesn't require, but S3</text>
+<text x="780" y="192">uploads fail without it</text>
+</svg>

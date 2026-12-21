@@ -18,7 +18,7 @@ Broker federation is how it can be done today. Gateway federation is the alterna
 
 New to IAM federation? [docs/aws-concepts.md](docs/aws-concepts.md) explains the AWS pieces this POC uses, such as OIDC providers, `AssumeRoleWithWebIdentity`, SigV4, and CloudTrail, with real values from the walkthrough.
 
-`./walkthrough.sh broker` and `./walkthrough.sh gateway` set the POC up and walk through one approach, one command at a time (see "Run it"). Both start with [docs/walkthrough.md](docs/walkthrough.md): the setup and the trust both approaches use. [docs/walkthrough-broker.md](docs/walkthrough-broker.md) and [docs/walkthrough-gateway.md](docs/walkthrough-gateway.md) have every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation.
+`./walkthrough.sh broker` and `./walkthrough.sh gateway` set the POC up and walk through one approach, one command at a time (see "Run it"). Both start with [docs/walkthrough.md](docs/walkthrough.md): the setup and the trust both approaches use. [docs/walkthrough-broker.md](docs/walkthrough-broker.md) and [docs/walkthrough-gateway.md](docs/walkthrough-gateway.md) have every command with a fuller explanation. [docs/plan.md](docs/plan.md) has the milestones, decisions, and problems found along the way, and [docs/gateway-federation-plan.md](docs/gateway-federation-plan.md) the status and remaining phases of gateway federation. [docs/agentgateway-prs.md](docs/agentgateway-prs.md) splits the AgentGateway patch into upstream PRs.
 
 ## Broker federation
 
