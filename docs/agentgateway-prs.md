@@ -19,6 +19,8 @@ Two pieces are general enhancements folded into PR 2 because it's their only use
 
 **Kind:** a fix to existing behavior. It doesn't add configuration, and it has nothing to do with Substrate or web identity.
 
+**Status:** issue filed 2026-12-26, [agentgateway#5128](https://github.com/agentgateway/agentgateway/issues/5128). The PR isn't open yet.
+
 ### The scenario it assumes
 
 `backendAuth.aws` signs requests on a client's behalf. There are two kinds of client, and PR 1 is about the second:
@@ -301,7 +303,7 @@ None of them changes `aws.rs`, `substrate/`, the cache, or `Cargo.lock`, so a re
 
 ## Before opening any of them
 
-- **Open an issue first.** We found no upstream issue or PR for web identity. The Code of Conduct asks that contributions come from a problem you're working on with the maintainers. One issue could cover web identity, and PR 1's bug could be its own.
+- **Open an issue first.** Done for PR 1 ([#5128](https://github.com/agentgateway/agentgateway/issues/5128)). We found no upstream issue or PR for web identity. The Code of Conduct asks that contributions come from a problem you're working on with the maintainers. One issue could cover web identity, and PR 1's bug could be its own.
 - **Write the words yourself.** That includes the PR descriptions, docs, code comments, and the schema descriptions generated from them. Disclose the AI assistance.
 - **Use Conventional Commits.** Recent upstream commits use `auth:` and `substrate:` prefixes, so `fix(auth): …` or `auth: …`.
 - **Run `make lint` and `make test`.** So far we've run `cargo fmt`, clippy, and the agentgateway lib tests.
