@@ -2,7 +2,7 @@
 
 These are working notes for splitting the patch (`patches/`, branch `aws-web-identity` in `~/rust/agentgateway-awsfed`) into upstream AgentGateway PRs. They record what each PR changes, why, what it depends on, and what evidence we have. They are not PR text. AgentGateway's [Code of Conduct](https://github.com/agentgateway/agentgateway/blob/main/CODE_OF_CONDUCT.md#generative-ai-policy) and PR template require the description, docs, and code comments to be written by a human, and AI assistance to be disclosed. The comments in the patch, and the schema descriptions generated from them, need rewriting before any PR.
 
-The patch is five commits on upstream `main` at `a0979709c0`. Its history follows how the POC grew (Substrate first, generalized later), so the PRs cut the same code differently.
+The patch is five commits on upstream `main` at `a0979709c0` (rebased 2026-12-20). [Upstream status](#upstream-status) tracks what upstream has added since. Its history follows how the POC grew (Substrate first, generalized later), so the PRs cut the same code differently.
 
 ![The proposed AgentGateway PRs. PR 1, sign the declared payload hash, is a general fix and needs nothing. PR 2, webIdentity with token.request, is a general feature and needs nothing. PR 2b, xDS and the controller, requires PR 2. PR 3, token.substrate, is Substrate-specific and requires PR 2. PR 2 and PR 3 don't require PR 1, but S3 uploads fail without it.](diagrams/agentgateway-prs.png)
 
@@ -55,7 +55,7 @@ The gateway signs with its own credentials, but it already lets the client choos
 ### Evidence
 
 - Unit tests: `declared_payload_hash_keeps_signable_values` and `declared_payload_hash_refuses_chunk_signed_uploads`.
-- Live, patched (gateway walkthrough 3.6): a 5 MiB put, a multipart upload of two 5 MiB parts, and a put with payload signing on, all through the gateway. 3.4 lists every header the patched gateway sends.
+- Live, patched (gateway walkthrough 3.6, last run 2026-12-21 on the rebased `awsfed-4f8a711afb`): a 5 MiB put, a multipart upload of two 5 MiB parts, and a put with payload signing on, all through the gateway. 3.4 lists every header the patched gateway sends.
 - Live, stock v1.8.1 (gateway walkthrough step 6): the failures above.
 - Still needed for the PR: a reproduction without Substrate. AgentGateway with explicit keys in front of S3, and the AWS CLI uploading a 5 MiB file. We captured the patched request this way with example keys ([gateway-federation.md](gateway-federation.md#the-request-before-and-after-the-gateway)), but not the stock failure.
 
@@ -136,7 +136,20 @@ A Substrate actor has no AWS credentials and never holds its JWT. Only the egres
 ### Evidence
 
 - Unit tests: the session name, minting requires `substrateEgress`, and the Substrate error mapping.
-- Live: the gateway walkthrough, steps 2 to 5. That covers per-actor prefixes, refusals, suspend and resume, and the CloudTrail entries.
+- Live: the gateway walkthrough, steps 2 to 5, last run 2026-12-21 on the rebased `awsfed-4f8a711afb`. That covers per-actor prefixes, refusals, suspend and resume, and the CloudTrail entries.
+
+## Upstream status
+
+Checked 2026-12-26: upstream `main` is 4 commits past our base `a0979709c0`.
+
+| Commit | Date | Change | Touches the patch? |
+|---|---|---|---|
+| `d9bd5decb9` | 2026-12-22 | llm: add Claude Opus 5.6 and handle schema enforcement failures (#5082) | no |
+| `07bd4c6fcb` | 2026-12-23 | guardrails: add `bodyExpression` for custom rejection bodies (#5112) | generated `schema/config.json` and `schema/config.md` only, far from our hunks |
+| `08237caafb` | 2026-12-24 | ui: bump es-toolkit to 1.54.0 (#5111) | no |
+| `86fef7a403` | 2026-12-24 | test: retry on stats port collision in hbone metrics test (#5120) | no |
+
+None of them changes `aws.rs`, `substrate/`, the cache, or `Cargo.lock`, so a rebase should apply cleanly. Regenerate the schema after it. We don't need to rebase for correctness, only when cutting each PR branch fresh off `main`.
 
 ## Before opening any of them
 
