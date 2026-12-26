@@ -19,7 +19,7 @@ Two pieces are general enhancements folded into PR 2 because it's their only use
 
 **Kind:** a fix to existing behavior. It doesn't add configuration, and it has nothing to do with Substrate or web identity.
 
-**Status:** issue filed 2026-12-26, [agentgateway#5128](https://github.com/agentgateway/agentgateway/issues/5128). The PR isn't open yet.
+**Status:** issue filed 2026-12-26, [agentgateway#5128](https://github.com/agentgateway/agentgateway/issues/5128). Branch pushed as [`christian-posta:aws-s3-declared-payload-hash`](https://github.com/christian-posta/agentgateway/tree/aws-s3-declared-payload-hash) (`b130bbaff6`, on upstream `main` at `86fef7a403`). The PR isn't open yet.
 
 ### The scenario it assumes
 
