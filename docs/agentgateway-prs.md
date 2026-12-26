@@ -19,7 +19,7 @@ Two pieces are general enhancements folded into PR 2 because it's their only use
 
 **Kind:** a fix to existing behavior. It doesn't add configuration, and it has nothing to do with Substrate or web identity.
 
-**Status:** issue filed 2026-12-26, [agentgateway#5128](https://github.com/agentgateway/agentgateway/issues/5128). Branch pushed as [`christian-posta:aws-s3-declared-payload-hash`](https://github.com/christian-posta/agentgateway/tree/aws-s3-declared-payload-hash) (`b130bbaff6`, on upstream `main` at `86fef7a403`). PR opened 2026-12-26, [agentgateway#5129](https://github.com/agentgateway/agentgateway/pull/5129), awaiting review.
+**Status:** issue filed 2026-12-26, [agentgateway#5128](https://github.com/agentgateway/agentgateway/issues/5128). Branch pushed as [`christian-posta:aws-s3-declared-payload-hash`](https://github.com/christian-posta/agentgateway/tree/aws-s3-declared-payload-hash) (`b130bbaff6`, on upstream `main` at `86fef7a403`). PR opened 2026-12-26, [agentgateway#5129](https://github.com/agentgateway/agentgateway/pull/5129), awaiting review. Its `controller-conformance` check failed in CI setup (curl exit 22 while installing the Rust toolchain), before building anything. A maintainer can re-run it.
 
 ### The scenario it assumes
 
@@ -149,7 +149,7 @@ A wrong value only breaks the client's own request. The client gains no authorit
 
 **Kind:** a general new feature. It has no Substrate code.
 
-**Status:** issue filed 2026-12-26, [agentgateway#5130](https://github.com/agentgateway/agentgateway/issues/5130). Decided: keep the cache refresh window and `ProxyError` in this PR, test `token.request` live with a standalone test IdP, and add an `examples/` entry. Branch pushed as [`christian-posta:aws-backend-auth-web-identity`](https://github.com/christian-posta/agentgateway/tree/aws-backend-auth-web-identity) (`c85f556493`, on upstream `main` at `86fef7a403`, not stacked on PR 1). Checks and the live test pass. PR not opened yet.
+**Status:** issue filed 2026-12-26, [agentgateway#5130](https://github.com/agentgateway/agentgateway/issues/5130). Decided: keep the cache refresh window and `ProxyError` in this PR, test `token.request` live with a standalone test IdP, and add an `examples/` entry. Branch pushed as [`christian-posta:aws-backend-auth-web-identity`](https://github.com/christian-posta/agentgateway/tree/aws-backend-auth-web-identity) (`c85f556493`, on upstream `main` at `86fef7a403`, not stacked on PR 1). Checks and the live test pass. PR opened 2026-12-26, [agentgateway#5131](https://github.com/agentgateway/agentgateway/pull/5131), awaiting review. It and PR 1 both change `sign_request`, so whichever merges second needs a small rebase.
 
 ### Why
 
