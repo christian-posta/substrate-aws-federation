@@ -258,6 +258,8 @@ Today, the same route can only sign every user's calls with the gateway's own id
 
 **Kind:** Substrate-specific. It requires PR 2. PR 1 isn't required, but S3 uploads with SDK defaults fail without it.
 
+**Status:** branch `aws-web-identity-substrate` in `~/rust/agentgateway-prs`, stacked on PR 2's branch (we assume PR 2 merges first). Checks and the live walkthrough pass. Not committed or pushed yet, and no issue filed yet. A merge with PR 1 conflicts in `sign_request` (PR 1's body handling against PR 2's `ProxyError` return), resolved by wrapping PR 1's buffer-limit error with `.into()`.
+
 ### Why it has to be in AgentGateway
 
 A Substrate actor has no AWS credentials and never holds its JWT. Only the egress gateway can mint an actor's JWT, through ate-api-server, and only the gateway knows which actor a request came from: `atunnel`'s CONNECT is authenticated with a `worker-for-actor` certificate. `token.request` can't do this, because it reads a token the caller sent. `token.substrate` has the gateway mint the JWT for the request's actor and exchange it, so each actor gets AWS credentials for its own identity with no secret in the actor.
@@ -302,8 +304,9 @@ Only steps 2, 4, and 6 are specific to Substrate. That's the code in PR 3. The r
 
 ### Evidence
 
-- Unit tests: the session name, minting requires `substrateEgress`, and the Substrate error mapping.
-- Live: the gateway walkthrough, steps 2 to 5, last run 2026-12-21 on the rebased `awsfed-4f8a711afb`. That covers per-actor prefixes, refusals, suspend and resume, and the CloudTrail entries.
+- Unit tests: config parsing with `audiences`, the Substrate error mapping (403, 503, 500), signing without `substrateEgress` (500), actor session names, and a test against `ateapimock` that the minter asks `MintActorJwt` for its actor and audiences and shares the actor JWT cache with `replaceHeaders`. Clippy, fmt, lib tests (2911 passed), and the schema.
+- Live, 2026-12-26: image `awsfed-pr3-c85f556493` (`sha256:e4cd1dd0…`), built from PR 3 plus PR 1 in a throwaway worktree, on `kind-aws-fed`. Gateway walkthrough steps 3 to 5 with `--no-setup`, after `./walkthrough.sh reset` and `scripts/72-gateway-config.sh web-identity`. Each actor wrote its own prefix, s3-signed-2 got 403 on s3-signed-1's, the 5 MiB and multipart uploads succeeded, the presigned URL got the expected 400, s3-signed-3 without a rule couldn't reach S3 or STS, suspend and resume worked, and CloudTrail showed `session=aws-fed.s3-signed-1` (22:30:09Z) and `aws-fed.s3-signed-2` (22:30:20Z), one each. The cluster went back to `awsfed-4f8a711afb` afterwards.
+- A gotcha for reruns: the walkthrough's setup runs `reset`, which turns the signing route off, so a run of steps 3 to 5 alone signs nothing unless it uses `--no-setup` after enabling the route. Its readiness check also only accepts images tagged `awsfed-*`, and redeploys stock v1.8.1 otherwise.
 
 ## Upstream status
 
