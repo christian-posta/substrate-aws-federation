@@ -118,7 +118,7 @@ It signs `SignableBody::Precomputed(declared)`, so the last line of its canonica
 
 Chunk-signed uploads are refused because each chunk's signature chains from the seed signature, which the client made with its own key, here the placeholder. The gateway would have to re-sign every chunk as it streams. boto3 doesn't use this mode over HTTPS by default.
 
-The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests. The patch applies it for every signing service. For the PR, we propose scoping the literal values to S3 (see [Questions for review](#questions-for-review)).
+The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests. The POC patch applies it for every signing service. The PR branch (`aws-s3-declared-payload-hash` in `~/rust/agentgateway-prs`, off upstream `main` at `86fef7a403`) scopes it to `serviceName: s3`, so every other service signs exactly as before.
 
 ### Why it's safe
 
@@ -132,7 +132,7 @@ A wrong value only breaks the client's own request. The client gains no authorit
 
 ### Questions for review
 
-- **How should it be scoped?** We propose honoring a declared hex hash for every service, since that's equivalent to hashing the body, and the literal values only when the signing service is S3 or an S3 variant. Today the patch honors the literals for every service. A client calling another service with `UNSIGNED-PAYLOAD` would then fail where it works today: the service hashes the body itself. Only that client's request breaks, and only S3 clients send these values in practice, but scoping rules the case out and keeps the change clearly limited to S3's rule. When the gateway builds the request itself, as for Bedrock, or the client isn't an AWS SDK, there's no header, and the signer buffers and hashes as before.
+- **How should it be scoped?** The PR branch honors the header only for `serviceName: s3`. Honoring a correct hex hash for every service would also be safe, since it's equivalent to hashing the body, but non-S3 SDKs don't send the header, so it gains nothing. Honoring the literal values for other services would break a client that sends one, because the service hashes the body itself. Scoping to S3 rules both out, and other services sign exactly as before. S3 variants (`s3-outposts`, `s3-object-lambda`) could be added if a reviewer wants them. When the gateway builds the request itself, as for Bedrock, or the client isn't an AWS SDK, there's no header, and the signer buffers and hashes as before.
 - **Should it be opt-in?** It turns large uploads from a 500 into a working stream. That's arguably the expected behavior, and an option would mostly let users keep the broken mode.
 
 ### Evidence
@@ -140,7 +140,8 @@ A wrong value only breaks the client's own request. The client gains no authorit
 - Unit tests: `declared_payload_hash_keeps_signable_values` and `declared_payload_hash_refuses_chunk_signed_uploads`.
 - Live, patched (gateway walkthrough 3.6, last run 2026-12-21 on the rebased `awsfed-4f8a711afb`): a 5 MiB put, a multipart upload of two 5 MiB parts, and a put with payload signing on, all through the gateway. 3.4 lists every header the patched gateway sends.
 - Live, stock v1.8.1 (gateway walkthrough step 6): the failures above.
-- Still needed for the PR: a reproduction without Substrate. AgentGateway with explicit keys in front of S3, and the AWS CLI uploading a 5 MiB file. We captured the patched request this way with example keys ([gateway-federation.md](gateway-federation.md#the-request-before-and-after-the-gateway)), but not the stock failure.
+- Unit tests on the PR branch: `declared_payload_hash_keeps_signable_values` (including other services ignoring the header), `declared_payload_hash_refuses_chunk_signed_uploads`, `sign_request_streams_s3_body_with_declared_hash`, and `sign_request_buffers_other_services`. The first three fail without the change. The lib tests (2902), clippy, and `make lint`'s fmt check pass.
+- A reproduction without Substrate, run 2026-12-26 ([`repro/agentgateway-s3-payload-hash`](../repro/agentgateway-s3-payload-hash)): AgentGateway with explicit keys in front of S3, and the AWS CLI 2.42 with its defaults, which declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with a CRC64NVME trailer. On stock v1.8.1, the 5-byte put got `SignatureDoesNotMatch`, the list worked, and the 5 MiB put got a 500 (`request body exceeds buffer limit of 2097152 bytes`). With the PR branch built locally, all three succeeded.
 
 ## PR 2: `webIdentity` with `token.request`
 
