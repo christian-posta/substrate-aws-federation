@@ -35,6 +35,7 @@ STACK_PREFIX="${STACK_PREFIX:-substrate-aws-fed}"
 ISSUER_STACK="${STACK_PREFIX}-issuer"
 FEDERATION_STACK="${STACK_PREFIX}-federation"
 SHARED_SESSION_STACK="${STACK_PREFIX}-shared-session"
+TEST_IDP_STACK="${STACK_PREFIX}-test-idp"
 
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }

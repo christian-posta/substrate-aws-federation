@@ -149,7 +149,7 @@ A wrong value only breaks the client's own request. The client gains no authorit
 
 **Kind:** a general new feature. It has no Substrate code.
 
-**Status:** issue filed 2026-12-26, [agentgateway#5130](https://github.com/agentgateway/agentgateway/issues/5130). Decided: keep the cache refresh window and `ProxyError` in this PR, test `token.request` live with a standalone test IdP, and add an `examples/` entry.
+**Status:** issue filed 2026-12-26, [agentgateway#5130](https://github.com/agentgateway/agentgateway/issues/5130). Decided: keep the cache refresh window and `ProxyError` in this PR, test `token.request` live with a standalone test IdP, and add an `examples/` entry. Branch `aws-backend-auth-web-identity` in `~/rust/agentgateway-prs`, off upstream `main` at `86fef7a403`, not stacked on PR 1. Checks pass and the live test passes. Not committed or pushed yet.
 
 ### Why
 
@@ -207,7 +207,7 @@ Today, the same route can only sign every user's calls with the gateway's own id
 - The gateway decodes the token without verifying it, because STS verifies it. It does this only to refuse an expired token (401) or one without `sub` (400) before calling STS, and to name the session.
 - `sessionName` is a fixed name or a CEL expression, as for `assumeRole`. By default, it's the token's `sub`, adjusted to AWS's session name rules.
 - `duration` sets the credentials' lifetime, from 15m to 12h, as a duration string. By default, STS issues an hour.
-- Credentials are cached per role, region, session name, and a SHA-256 of the token, and refreshed in the five minutes before they expire.
+- Credentials are cached per role, region, session name, and a SHA-256 of the token, and refreshed up to five minutes before they expire (at most a tenth of their lifetime).
 - Exchange failures map to the statuses `oauthTokenExchange` returns. A token STS rejects is a 400, an expired one a 401, an unreachable or throttling STS a 502, and anything else a 500.
 - `aws-sdk-sts` becomes a direct dependency. It was already in `Cargo.lock` through `aws-config`, and the lock gains 4 lines.
 
@@ -229,9 +229,24 @@ Today, the same route can only sign every user's calls with the gateway's own id
 
 ### Evidence
 
-- Unit tests: config parsing, `duration` bounds, each token location, the expired, malformed, and missing-`sub` cases, `jwtAuth` removing the token, and the error mapping.
-- Not yet live-tested against AWS. The only live run used `token.substrate`. A live test needs a JWT from an issuer AWS trusts. The cluster's Substrate issuer already is one: a `substrateEgress` rule with a `replaceHeaders` effect could put the actor's JWT in a header, and `token.request.source.header` could read it there. That would test `token.request` with no new identity provider.
-- For the PR, an example under `examples/`, like `traffic-token-exchange`. Both recent `backendAuth` additions shipped with one.
+- Unit tests: config parsing, `duration` bounds, each token location, the expired, malformed, and missing-`sub` cases, `jwtAuth` removing the token, a missing token refused before any STS call, session names from claims, and the error mapping. 9 tests, all new.
+- `make lint`'s fmt check, clippy with `-D warnings` and the disallowed rules, lib tests (2908 passed), `validate_examples`, and the schema regenerated with `cargo xtask schema`.
+- Live, 2026-12-26, against a standalone test IdP ([`scripts/74-test-idp.sh`](../scripts/74-test-idp.sh), tokens from [`scripts/75-test-idp-token.sh`](../scripts/75-test-idp-token.sh)): an RSA key whose discovery document and key set are published under `/test-idp` on the issuer's CloudFront host, an IAM OIDC provider for it, and a role whose policy gives each `sub` its own `web-identity/<sub>/` prefix in the data bucket. [`repro/agentgateway-web-identity/run.sh`](../repro/agentgateway-web-identity/run.sh) runs a local PR 2 build with `token.request`:
+
+  | Request through the gateway | Result |
+  |---|---|
+  | `GetCallerIdentity` as alice | 200, `assumed-role/…-UserRole-…/alice` |
+  | `GetCallerIdentity` as bob | 200, `assumed-role/…-UserRole-…/bob` |
+  | No token | 400, before any STS call |
+  | Expired token | 401 |
+  | Token with a bad signature | 400 (STS `InvalidIdentityToken`) |
+  | alice puts and gets `web-identity/alice/hello.txt` | 200, 200 |
+  | bob gets alice's object | 403 `AccessDenied` from S3 |
+  | bob puts `web-identity/bob/hello.txt` | 200 |
+
+  One run's bob-reads-alice request got a 503 from a connection reset to S3. Four repeats and a full rerun gave the 403.
+- `examples/traffic-aws-web-identity`: STS and S3 routes, with the README's commands run live against the test IdP (the STS route returned alice's session, the S3 PUT returned 200).
+- Teardown when PR 2 is done: delete the `substrate-aws-fed-test-idp` stack, the issuer bucket's `test-idp/` objects, and the data bucket's `web-identity/` objects. The gateway federation stacks stay.
 
 ## PR 2b: `webIdentity` in xDS and the controller
 

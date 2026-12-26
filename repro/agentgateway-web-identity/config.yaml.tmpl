@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# Callers send their own OIDC token as a bearer token. backendAuth.aws exchanges
+# it at STS (AssumeRoleWithWebIdentity) and signs with the caller's credentials.
+binds:
+- port: 8081   # STS, for GetCallerIdentity
+  listeners:
+  - routes:
+    - policies:
+        urlRewrite:
+          authority:
+            full: sts.${AWS_REGION}.amazonaws.com
+      backends:
+      - host: sts.${AWS_REGION}.amazonaws.com:443
+        policies:
+          backendTLS: {}
+          backendAuth:
+            aws:
+              region: ${AWS_REGION}
+              serviceName: sts
+              webIdentity:
+                roleArn: ${ROLE_ARN}
+                token:
+                  request: {}   # Authorization: Bearer <token>
+- port: 8082   # S3
+  listeners:
+  - routes:
+    - policies:
+        urlRewrite:
+          authority:
+            full: s3.${AWS_REGION}.amazonaws.com
+      backends:
+      - host: s3.${AWS_REGION}.amazonaws.com:443
+        policies:
+          backendTLS: {}
+          backendAuth:
+            aws:
+              region: ${AWS_REGION}
+              serviceName: s3
+              webIdentity:
+                roleArn: ${ROLE_ARN}
+                token:
+                  request: {}
+                duration: 15m

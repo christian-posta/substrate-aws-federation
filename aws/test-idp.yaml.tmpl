@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  A test OIDC identity provider for AgentGateway's webIdentity with
+  token.request: an IAM OIDC provider for a key pair whose discovery document
+  and key set live under /test-idp on the issuer's CloudFront host, and a role
+  any of its users may assume, each with its own prefix in the data bucket.
+  Rendered by scripts/74-test-idp.sh, which fills in the issuer.
+
+Parameters:
+  DataBucket:
+    Type: String
+    Description: The federation stack's data bucket.
+
+Resources:
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://__ISSUER__
+      ClientIdList:
+        - sts.amazonaws.com
+
+  UserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "__ISSUER__:aud": sts.amazonaws.com
+      Policies:
+        - PolicyName: own-prefix
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "arn:aws:s3:::${DataBucket}/web-identity/${!__ISSUER__:sub}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${DataBucket}"
+                Condition:
+                  StringLike:
+                    s3:prefix: ["web-identity/${__ISSUER__:sub}/*"]
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt UserRole.Arn
