@@ -149,6 +149,8 @@ A wrong value only breaks the client's own request. The client gains no authorit
 
 **Kind:** a general new feature. It has no Substrate code.
 
+**Status:** issue filed 2026-12-26, [agentgateway#5130](https://github.com/agentgateway/agentgateway/issues/5130). Decided: keep the cache refresh window and `ProxyError` in this PR, test `token.request` live with a standalone test IdP, and add an `examples/` entry.
+
 ### Why
 
 Today `backendAuth.aws` signs with the gateway's own AWS identity: explicit keys, the default provider chain, or either followed by `AssumeRole`. Every caller shares that identity. `AssumeRoleWithWebIdentity` lets AWS issue credentials for the caller instead, from a JWT that an IAM OIDC provider trusts:
