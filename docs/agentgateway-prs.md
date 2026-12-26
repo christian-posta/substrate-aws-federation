@@ -19,33 +19,93 @@ Two pieces are general enhancements folded into PR 2 because it's their only use
 
 **Kind:** a fix to existing behavior. It doesn't add configuration, and it has nothing to do with Substrate or web identity.
 
-### Background: the payload hash in SigV4
+### The scenario it assumes
 
-A SigV4 signature covers a canonical form of the request, and the last line of that form is a hash of the body. S3 lets the client choose that line and send the same value in the `x-amz-content-sha256` header:
+`backendAuth.aws` signs requests on a client's behalf. There are two kinds of client, and PR 1 is about the second:
+
+- **The gateway builds the request itself,** as for Bedrock in the LLM section, where the client speaks an OpenAI-style API and AgentGateway translates it. Nothing in the request declares a payload hash, so PR 1 changes nothing here.
+- **An AWS SDK sends the request, and the gateway re-signs it.** An SDK signs by default, and needs credentials to do it. So a client behind a re-signing gateway is given placeholder credentials, either explicitly or pointed at the gateway with `endpoint_url`. In Substrate's case, the actor has placeholder keys and the egress gateway intercepts its connection to the real S3 host. The route removes the client's signature (`Authorization`, `X-Amz-Date`, `X-Amz-Security-Token`) with a `requestHeaderModifier`, and the gateway signs again with real credentials.
+
+In the second case, the client's signature is thrown away, but the headers that describe the body stay, and the gateway signs over them. For S3, the important one is `x-amz-content-sha256`, because S3 requires it on every SigV4 request and uses it to check the signature. Other services don't send it.
+
+So the assumption is general, not specific to Substrate: any S3 client using an AWS SDK behind a re-signing `backendAuth.aws` route hits it. Substrate only changes how the request reaches the gateway, by interception instead of `endpoint_url`. The headers are the same. Our evidence is from Substrate tests and one local capture with explicit keys ([gateway-federation.md](gateway-federation.md#the-request-before-and-after-the-gateway)), which is why the PR needs a reproduction without Substrate.
+
+Removing the client's signature headers is configuration today: the signer doesn't do it, so the POC's route has the `requestHeaderModifier`. We haven't tested what stock signing does when they're left in. PR 1 doesn't change this, but reviewers may ask whether the signer should remove them itself.
+
+### An example: an actor uploads `hello`
+
+An actor calls `PutObject` with boto3 1.44's default settings and a 5-byte body, `hello`.
+
+**What SigV4 signs.** The signature is an HMAC over a canonical request: the method, path, query, signed headers, and on the last line a payload hash. The client says what that hash is in `x-amz-content-sha256`. When S3 checks the signature, it rebuilds the canonical request and puts the header's value on the last line. It doesn't hash the body for this. The header can be:
 
 - the body's hex SHA-256, so the signature covers the body;
 - `UNSIGNED-PAYLOAD`, so it doesn't, and TLS protects the body in transit;
 - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, for an `aws-chunked` body with a checksum in a trailer that S3 checks instead;
-- `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and its variants, where each chunk carries its own signature chained from the signer's secret key.
+- `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and its variants, where each chunk carries its own signature.
 
-S3 builds its canonical request from that header, so the signature has to use the same value. Other AWS services hash the body they receive.
+**What boto3 sends by default:**
 
-### What stock AgentGateway does
+```
+PUT /actor/aws-fed/s3-signed-1/notes.txt
+Host: <bucket>.s3.us-west-2.amazonaws.com
+Content-Encoding: aws-chunked
+X-Amz-Content-SHA256: STREAMING-UNSIGNED-PAYLOAD-TRAILER
+X-Amz-Decoded-Content-Length: 5
+X-Amz-Trailer: x-amz-checksum-crc32
+Authorization: AWS4-HMAC-SHA256 Credential=AKIAPLACEHOLDER00000/...   (the route removes this)
 
-`sign_request` in `aws.rs` buffers the whole body, up to the route's buffer limit (`maxBufferSize`, 2 MiB by default), and signs its SHA-256 (`SignableBody::Bytes`). It leaves the client's `x-amz-content-sha256` header in place, and signs it as a header too, because it signs every `x-amz-*` header. That causes two failures in front of S3:
+5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n
+```
 
-- **The SDK's default upload fails with `SignatureDoesNotMatch`.** boto3 1.44's default `PutObject` over HTTPS declares `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. The gateway signs the body's hash, S3 uses the declared value, and the signatures differ. The AWS SDKs adopted these checksum defaults in 2025, so a current client hits this unless it turns payload signing on and checksums down. We only captured boto3.
-- **Bodies over the buffer limit are refused** with a 500 before they reach S3: `request body exceeds buffer limit of 2097152 bytes`. Even a client that declares the body's hash can't upload more than 2 MiB, and every multipart part but the last is at least 5 MiB.
+The client doesn't hash the body. It promises a CRC32 in the trailer, and S3 checks that.
 
-Gateway walkthrough step 6 reproduces both on stock v1.8.1 (6.5 and 6.7). 6.6 shows the narrow case that works: payload signing on and `checksum: when_required`, so the client declares the body's hash and the body fits.
+**What stock AgentGateway does.** `sign_request` in `aws.rs`:
+
+1. Buffers the whole body, up to the route's buffer limit (`maxBufferSize`, 2 MiB by default). Over that, it fails with `request body exceeds buffer limit of 2097152 bytes`.
+2. Signs `SignableBody::Bytes(body)`, so the SigV4 library hashes the buffered bytes and puts that hash on the last line.
+3. Signs every `x-amz-*` header as it is, including the client's `x-amz-content-sha256`.
+
+So the two sides build different canonical requests:
+
+| Line | The gateway signs | S3 rebuilds |
+|---|---|---|
+| `x-amz-content-sha256:` header line | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` |
+| last line, the payload hash | `7c85c14d…b2821d`, the SHA-256 of the framed body | `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, the header's value |
+
+The signatures differ, and S3 returns `SignatureDoesNotMatch` (gateway walkthrough 6.5).
+
+**The case that works (6.6).** With payload signing on and `checksum: when_required`, the client sends `X-Amz-Content-SHA256: 2cf24dba…938b9824`, the SHA-256 of `hello`. The gateway hashes the same bytes, gets the same value, and S3 accepts it. That takes non-default SDK settings, and the body must fit in the buffer.
+
+**Large bodies (6.7).** A 5 MiB put fails with a 500 before signing, whatever the header says, because the body doesn't fit in the buffer. Every multipart part but the last is at least 5 MiB, so multipart uploads can't work either.
+
+The AWS SDKs adopted these checksum defaults in 2025, so a current client hits the first failure unless it changes its settings. We captured only boto3.
 
 ### The change
 
-When the request carries `x-amz-content-sha256` with a hex SHA-256, `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, the gateway signs that value (`SignableBody::Precomputed`) and doesn't buffer the body, so it streams through. It refuses chunk-signed uploads (`STREAMING-` values other than the unsigned trailer), because only the client's secret key can sign their chunks. Without the header, it buffers and hashes the body as before. The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests.
+Before signing, read `x-amz-content-sha256`:
+
+| The client declared | The patched gateway |
+|---|---|
+| a hex SHA-256 | signs that hash |
+| `UNSIGNED-PAYLOAD` or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | signs that value |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` or another chunk-signed value | refuses the request |
+| no header | buffers and hashes the body, as before |
+
+It signs `SignableBody::Precomputed(declared)`, so the last line of its canonical request is the value S3 will use. It doesn't read the body, so the body streams through with no size limit. In the example, both sides now put `STREAMING-UNSIGNED-PAYLOAD-TRAILER` on the last line, and the signatures match. The 5 MiB put and the multipart upload in walkthrough 3.6 work the same way.
+
+Chunk-signed uploads are refused because each chunk's signature chains from the seed signature, which the client made with its own key, here the placeholder. The gateway would have to re-sign every chunk as it streams. boto3 doesn't use this mode over HTTPS by default.
+
+The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests.
 
 ### Why it's safe
 
-The gateway signs with its own credentials, but it already lets the client choose the body. A signature over the body protects it between the signer and AWS, and that hop runs over TLS. S3 still checks a declared hash, or the trailer checksum, against the body it receives, so a wrong value only breaks the client's own request. The client gains no authority it didn't have.
+The gateway never vouched for the body's contents. Stock behavior hashes whatever bytes arrived, so it would sign a tampered body just as readily. With the change, the gateway signs the client's declaration, and S3 still checks the body against it:
+
+- **A hex hash:** S3 hashes the body it receives and rejects a mismatch (`XAmzContentSHA256Mismatch`).
+- **The trailer:** S3 checks the CRC32 in the trailer.
+- **`UNSIGNED-PAYLOAD`:** the body's integrity relies on TLS, exactly as when the client signs this way itself.
+
+A wrong value only breaks the client's own request. The client gains no authority it didn't have.
 
 ### Questions for review
 
@@ -72,6 +132,45 @@ Today `backendAuth.aws` signs with the gateway's own AWS identity: explicit keys
 - The gateway needs no AWS credentials for this path, since the STS call is unsigned.
 
 Any OIDC issuer AWS trusts works. That includes a Kubernetes service account issuer, an enterprise IdP's user tokens, or a workload identity system. It also matches how AgentGateway already treats tokens: `oauthTokenExchange` exchanges the caller's token at an authorization server, and this exchanges it at STS.
+
+### An example: a chat user's token becomes their own Bedrock session
+
+This example is illustrative. `token.request` has only unit tests, and we haven't run AgentGateway's Bedrock path with it.
+
+Alice uses a chat app. Her IdP, `https://idp.example.com`, gives the app an ID token with these claims:
+
+```json
+{"iss": "https://idp.example.com", "sub": "user:alice@example.com", "aud": "sts.amazonaws.com", "exp": 1798300000}
+```
+
+AWS trusts that IdP: account `111122223333` has an IAM OIDC provider for `idp.example.com`, and role `chat-users` trusts it, with conditions on `aud` and `sub`.
+
+The app calls AgentGateway's OpenAI-compatible endpoint with `Authorization: Bearer <alice's token>`. The route's backend is Bedrock, with:
+
+```yaml
+backendAuth:
+  aws:
+    webIdentity:
+      roleArn: arn:aws:iam::111122223333:role/chat-users
+      token:
+        request: {}       # source defaults to the Authorization bearer header
+      duration: 1h
+```
+
+What happens:
+
+1. Optionally, `jwtAuth` validates the token first and keeps it in the request (`preserveToken: true`). That rejects bad tokens before they cost an STS call.
+2. AgentGateway translates the request into a Bedrock call, as it does today.
+3. `webIdentity` reads the token from `source`. It decodes the token without verifying it, because STS verifies it. It returns 401 if the token has expired and 400 if it has no `sub`, before calling STS.
+4. It names the session after `sub`, adjusted to AWS's rules: `user:alice@example.com` becomes `user.alice@example.com`. `sessionName` can set a fixed name or a CEL expression over the claims instead, such as `jwt.email`.
+5. It looks up credentials by role, region, session name, and the token's SHA-256. On a miss, it calls `AssumeRoleWithWebIdentity` with the role, the session name, the token, and `DurationSeconds=3600`. The call is unsigned, so the gateway needs no AWS credentials for it.
+6. STS checks the token's signature, issuer, and audience against the OIDC provider, and the role's trust policy against its claims. It returns credentials for `arn:aws:sts::111122223333:assumed-role/chat-users/user.alice@example.com`.
+7. The gateway signs the Bedrock request with Alice's credentials. CloudTrail records the call under her session, and the role's policies can use her token's claims, for example through session tags her IdP adds.
+8. Her next request with the same token is a cache hit, until five minutes before the credentials expire. A refreshed token is a new cache entry and one more exchange. Bob's token gets his own session, so the two never share credentials.
+
+Today, the same route can only sign every user's calls with the gateway's own identity, so AWS sees one principal for all of them.
+
+**In front of S3,** the caller is usually an AWS SDK, which already uses `Authorization` for its own SigV4 signature. So the token goes in another header, `request: {source: {header: {name: x-id-token}}}`. The route removes the SDK's signature headers, as in the POC, and uploads need PR 1.
 
 ### What's in it
 
@@ -119,6 +218,31 @@ Any OIDC issuer AWS trusts works. That includes a Kubernetes service account iss
 ### Why it has to be in AgentGateway
 
 A Substrate actor has no AWS credentials and never holds its JWT. Only the egress gateway can mint an actor's JWT, through ate-api-server, and only the gateway knows which actor a request came from: `atunnel`'s CONNECT is authenticated with a `worker-for-actor` certificate. `token.request` can't do this, because it reads a token the caller sent. `token.substrate` has the gateway mint the JWT for the request's actor and exchange it, so each actor gets AWS credentials for its own identity with no secret in the actor.
+
+### An example: actor `s3-signed-1` writes to S3
+
+This is gateway walkthrough step 3, with the values from the 2026-12-21 run.
+
+1. **The actor makes an ordinary SDK call.** `s3-signed-1` in atespace `aws-fed` has placeholder keys (`AKIAPLACEHOLDER00000`) and no JWT. Its boto3 calls `PutObject` on `https://<bucket>.s3.us-west-2.amazonaws.com/actor/aws-fed/s3-signed-1/notes.txt`.
+2. **The gateway learns who's calling.** The actor's TCP connection is redirected to `atunnel`, which opens an mTLS CONNECT through the egress gateway, presenting a `worker-for-actor` certificate for this actor.
+3. **The gateway can read the request.** The actor's egress policy has an `https` rule for S3, so the gateway terminates TLS with its own CA, which the actor trusts. The request matches the `aws-s3-signing` route.
+4. **`substrateEgress` runs, as on every actor connection.** It identifies the actor, checks the egress policy, and puts an `ActorJwtMinter` for this actor on the request. The minter carries the actor's identity, the ate-api-server client, and the actor JWT cache that `replaceHeaders` already uses.
+5. **The route removes the SDK's signature** (`Authorization`, `X-Amz-Date`, `X-Amz-Security-Token`).
+6. **`webIdentity` with `token.substrate` mints the actor's JWT.** The minter calls `MintActorJwt` on ate-api-server, with audience `sts.amazonaws.com` and a 15-minute lifetime:
+
+   ```json
+   {"iss": "https://d3l6degu2gkqs3.cloudfront.net", "sub": "actor/aws-fed/s3-signed-1", "aud": ["sts.amazonaws.com"],
+    "actor.ate.dev": {"atespace": "aws-fed", "actorName": "s3-signed-1", "actorUID": "…", "node": "…"}}
+   ```
+
+7. **From here, it's PR 2's exchange.** The session is named `aws-fed.s3-signed-1`, and credentials are cached per actor: `actor/aws-fed/s3-signed-1#<uid>`. Substrate mints the same claims for an actor each time, so one exchange covers all of the actor's JWTs while the credentials last. A recreated actor with the same name gets a new UID, so it gets its own entry.
+8. **STS checks the role's trust policy:** `aud` is `sts.amazonaws.com`, and `sub` matches `actor/aws-fed/*`. It returns credentials for `…:assumed-role/substrate-aws-fed-federation-ActorRole-…/aws-fed.s3-signed-1`.
+9. **The gateway signs** with those credentials, over the declared payload hash (PR 1), and S3 accepts the put. The role's policy allows objects under `${issuer:sub}/*`, which for this session is `actor/aws-fed/s3-signed-1/*`.
+10. **Another actor stays in its prefix.** `s3-signed-2` gets its own session, with `sub=actor/aws-fed/s3-signed-2`. Reading `s3-signed-1`'s object returns `AccessDenied` (walkthrough 3.5).
+
+CloudTrail recorded one exchange per actor, `session=aws-fed.s3-signed-1` at 18:26:15Z and `session=aws-fed.s3-signed-2` at 18:26:26Z, from the cluster's address. If the role's trust policy refuses the actor, the actor gets a 403 (`SubstrateEgressDenied`), and the gateway's request log has STS's reason.
+
+Only steps 2, 4, and 6 are specific to Substrate. That's the code in PR 3. The rest is PR 2's exchange and stock signing.
 
 ### What's in it
 
