@@ -32,11 +32,34 @@ So the assumption is general, not specific to Substrate: any S3 client using an 
 
 Removing the client's signature headers is configuration today: the signer doesn't do it, so the POC's route has the `requestHeaderModifier`. We haven't tested what stock signing does when they're left in. PR 1 doesn't change this, but reviewers may ask whether the signer should remove them itself.
 
+### SigV4 mechanics, and where S3 differs
+
+The rule underneath is general SigV4. The signature is an HMAC over a canonical request: the method, path, query, signed headers, and on the last line a payload hash. The signer and the verifier must put the same value on that line, or the signatures differ. That holds for every AWS service.
+
+What differs by service is who chooses that value:
+
+| Service | Who sets the payload hash line | What a re-signing gateway must sign |
+|---|---|---|
+| Most services (Bedrock, Lambda, STS, DynamoDB, …) | the verifier hashes the body it received | the body's real hash, as stock AgentGateway does |
+| S3 and its variants | the verifier takes the client's `x-amz-content-sha256`, which can be a hash, `UNSIGNED-PAYLOAD`, or a streaming value | the declared value |
+
+The `aws-sigv4` crate says the same: its `PayloadChecksumKind::XAmzSha256` setting is "required for S3", and the default, which adds no header, "will work for services other than S3".
+
+So stock AgentGateway mixes the two rules. It always hashes the body, the general rule, but it forwards and signs the client's S3-style declaration, and S3 follows the declaration. PR 1 has the gateway follow S3's rule when the client has already chosen it.
+
+Two parts of the change are general mechanics, and one is S3's:
+
+- **A correct declared hex hash is safe for any service.** Signing it gives the same canonical request as hashing the body, without buffering.
+- **The buffer limit is a general consequence of signing a hash.** The signer needs the whole body before the request leaves. Only a service that lets the client opt out of hashing can have large bodies streamed through a re-signer, and that's S3. Other services stay buffered, or use their own streaming signatures, such as event streams, which PR 1 doesn't touch.
+- **The literal values are S3's:** `UNSIGNED-PAYLOAD` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. Another service hashes the body itself, so signing one of them breaks the request.
+
+We're sure of S3. A few S3-style services, Glacier among them, are believed to read the header too, but we haven't confirmed the list.
+
 ### An example: an actor uploads `hello`
 
 An actor calls `PutObject` with boto3 1.44's default settings and a 5-byte body, `hello`.
 
-**What SigV4 signs.** The signature is an HMAC over a canonical request: the method, path, query, signed headers, and on the last line a payload hash. The client says what that hash is in `x-amz-content-sha256`. When S3 checks the signature, it rebuilds the canonical request and puts the header's value on the last line. It doesn't hash the body for this. The header can be:
+**What S3 reads.** The client says what the payload hash is in `x-amz-content-sha256`. When S3 checks the signature, it rebuilds the canonical request and puts the header's value on the last line. It doesn't hash the body for this. The header can be:
 
 - the body's hex SHA-256, so the signature covers the body;
 - `UNSIGNED-PAYLOAD`, so it doesn't, and TLS protects the body in transit;
@@ -95,7 +118,7 @@ It signs `SignableBody::Precomputed(declared)`, so the last line of its canonica
 
 Chunk-signed uploads are refused because each chunk's signature chains from the seed signature, which the client made with its own key, here the placeholder. The gateway would have to re-sign every chunk as it streams. boto3 doesn't use this mode over HTTPS by default.
 
-The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests.
+The change is `declared_payload_hash` and about 20 lines in `sign_request`, plus two unit tests. The patch applies it for every signing service. For the PR, we propose scoping the literal values to S3 (see [Questions for review](#questions-for-review)).
 
 ### Why it's safe
 
@@ -109,7 +132,7 @@ A wrong value only breaks the client's own request. The client gains no authorit
 
 ### Questions for review
 
-- **Should it apply only to S3?** A client calling another service through `backendAuth.aws` could send `UNSIGNED-PAYLOAD`. That service hashes the body itself, so the request would fail after this change, where today it works. Only S3 clients send these values in practice. Limiting the change to the `s3` signing service (and S3 Express) would rule the case out.
+- **How should it be scoped?** We propose honoring a declared hex hash for every service, since that's equivalent to hashing the body, and the literal values only when the signing service is S3 or an S3 variant. Today the patch honors the literals for every service. A client calling another service with `UNSIGNED-PAYLOAD` would then fail where it works today: the service hashes the body itself. Only that client's request breaks, and only S3 clients send these values in practice, but scoping rules the case out and keeps the change clearly limited to S3's rule. When the gateway builds the request itself, as for Bedrock, or the client isn't an AWS SDK, there's no header, and the signer buffers and hashes as before.
 - **Should it be opt-in?** It turns large uploads from a 500 into a working stream. That's arguably the expected behavior, and an option would mostly let users keep the broken mode.
 
 ### Evidence
