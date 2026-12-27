@@ -258,7 +258,7 @@ Today, the same route can only sign every user's calls with the gateway's own id
 
 **Kind:** Substrate-specific. It requires PR 2. PR 1 isn't required, but S3 uploads with SDK defaults fail without it.
 
-**Status:** branch `aws-web-identity-substrate` in `~/rust/agentgateway-prs`, stacked on PR 2's branch (we assume PR 2 merges first). Checks and the live walkthrough pass. Committed as `4c79b5b63d` and pushed to `christian-posta:aws-web-identity-substrate`. No issue for this one; the PR description states the problem. Against main the PR shows PR 2's commit too until #5131 merges, then it needs a rebase onto main. A merge with PR 1 conflicts in `sign_request` (PR 1's body handling against PR 2's `ProxyError` return), resolved by wrapping PR 1's buffer-limit error with `.into()`.
+**Status:** branch `aws-web-identity-substrate` in `~/rust/agentgateway-prs`, stacked on PR 2's branch (we assume PR 2 merges first). Checks and the live walkthrough pass. Committed as `4c79b5b63d` and pushed to `christian-posta:aws-web-identity-substrate`. No issue for this one; the PR description states the problem. Opened as [#5137](https://github.com/agentgateway/agentgateway/pull/5137) against main, mergeable, checks running. Against main the PR shows PR 2's commit too until #5131 merges, then it needs a rebase onto main. A merge with PR 1 conflicts in `sign_request` (PR 1's body handling against PR 2's `ProxyError` return), resolved by wrapping PR 1's buffer-limit error with `.into()`.
 
 ### Why it has to be in AgentGateway
 
